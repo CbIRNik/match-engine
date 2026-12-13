@@ -1,9 +1,8 @@
 use match_engine::{
-    Amount, CancelReason, ClientOrderId, EngineConfig, EngineConfigError, EngineEvent,
-    IncomingOrder, MAX_PRICE_SCALE, MatchEngine, OrderSide, OrderType, Price, RejectReason,
-    SelfTradeAction, TimeInForce,
+    AmendOrder, Amount, CancelReason, ClientOrderId, EngineConfig, EngineConfigError, EngineEvent,
+    IncomingOrder, MatchEngine, OrderSide, OrderType, Price, RejectReason, SelfTradeAction,
+    TimeInForce,
 };
-use rust_decimal::Decimal;
 use uuid::Uuid;
 
 fn cid(id: u128) -> ClientOrderId {
@@ -14,8 +13,8 @@ fn user(id: u128) -> Uuid {
     Uuid::from_u128(0x2000_0000 + id)
 }
 
-fn price(s: &str) -> Price {
-    Price(s.parse::<Decimal>().unwrap())
+fn price(ticks: u128) -> Price {
+    Price(ticks)
 }
 
 fn limit(
@@ -23,7 +22,7 @@ fn limit(
     uid: u128,
     side: OrderSide,
     amount: u128,
-    p: &str,
+    p: u128,
     tif: TimeInForce,
     post_only: bool,
 ) -> IncomingOrder {
@@ -55,8 +54,8 @@ fn rejects_zero_and_over_max_amounts() {
     let mut engine = MatchEngine::default();
 
     for (idx, order) in [
-        limit(1, 1, OrderSide::Buy, 0, "100.00", TimeInForce::GTC, false),
-        limit(2, 1, OrderSide::Sell, 0, "100.00", TimeInForce::GTC, false),
+        limit(1, 1, OrderSide::Buy, 0, 10_000, TimeInForce::GTC, false),
+        limit(2, 1, OrderSide::Sell, 0, 10_000, TimeInForce::GTC, false),
         market(3, 1, OrderSide::Buy, 0),
         market(4, 1, OrderSide::Sell, 0),
         limit(
@@ -64,7 +63,7 @@ fn rejects_zero_and_over_max_amounts() {
             1,
             OrderSide::Buy,
             u128::from(u64::MAX) + 1,
-            "100.00",
+            10_000,
             TimeInForce::GTC,
             false,
         ),
@@ -87,7 +86,7 @@ fn rejects_zero_and_over_max_amounts() {
 }
 
 #[test]
-fn accepts_boundary_max_u64_and_min_positive_amounts() {
+fn accepts_boundary_max_u64_and_min_positive_amounts_and_prices() {
     let mut engine = MatchEngine::default();
 
     let ev_min = engine.process(limit(
@@ -95,28 +94,29 @@ fn accepts_boundary_max_u64_and_min_positive_amounts() {
         1,
         OrderSide::Sell,
         1,
-        "100.00",
+        1,
         TimeInForce::GTC,
         false,
     ));
     assert!(matches!(
         ev_min.as_slice(),
-        [EngineEvent::OrderPlaced { amount, .. }] if *amount == Amount(1)
+        [EngineEvent::OrderPlaced { amount, price: p, .. }]
+            if *amount == Amount(1) && *p == Price(1)
     ));
 
-    let max_order = u128::from(u64::MAX);
     let ev_max = engine.process(limit(
         2,
         2,
         OrderSide::Sell,
-        max_order,
-        "101.00",
+        Amount::MAX_ORDER.raw(),
+        Price::MAX_ORDER.raw(),
         TimeInForce::GTC,
         false,
     ));
     assert!(matches!(
         ev_max.as_slice(),
-        [EngineEvent::OrderPlaced { amount, .. }] if *amount == Amount(max_order)
+        [EngineEvent::OrderPlaced { amount, price: p, .. }]
+            if *amount == Amount::MAX_ORDER && *p == Price::MAX_ORDER
     ));
 }
 
@@ -128,7 +128,7 @@ fn rejects_order_when_both_amount_and_price_are_invalid() {
         1,
         OrderSide::Buy,
         0,
-        "-10.00",
+        0,
         TimeInForce::GTC,
         false,
     ));
@@ -142,10 +142,10 @@ fn rejects_order_when_both_amount_and_price_are_invalid() {
 }
 
 #[test]
-fn rejects_zero_negative_overscaled_and_huge_prices() {
+fn rejects_zero_and_over_max_prices() {
     let mut engine = MatchEngine::default();
 
-    for (idx, p) in ["0", "0.000", "-0.01", "-100", "100.123456789", "0.000000001"]
+    for (idx, p) in [0u128, u128::from(u64::MAX) + 1, u128::MAX]
         .into_iter()
         .enumerate()
     {
@@ -169,59 +169,6 @@ fn rejects_zero_negative_overscaled_and_huge_prices() {
             "expected InvalidPrice for {p}, got {ev:?}"
         );
     }
-
-    // Decimal::MAX overflows scale 8 mantissa check and must return InvalidPrice, not panic.
-    let huge = engine.process(IncomingOrder {
-        client_order_id: cid(99),
-        user_id: user(1),
-        side: OrderSide::Sell,
-        amount: Amount(10),
-        order_type: OrderType::Limit {
-            post_only: false,
-            price: Price(Decimal::MAX),
-            tif: TimeInForce::GTC,
-        },
-    });
-    assert!(matches!(
-        huge.as_slice(),
-        [EngineEvent::OrderRejected {
-            reason: RejectReason::InvalidPrice,
-            ..
-        }]
-    ));
-}
-
-#[test]
-fn accepts_max_scale_8_and_normalizes_trailing_zeros() {
-    let mut engine = MatchEngine::default();
-
-    let ev1 = engine.process(limit(
-        1,
-        1,
-        OrderSide::Sell,
-        10,
-        "100.1234567800",
-        TimeInForce::GTC,
-        false,
-    ));
-    assert!(matches!(
-        ev1.as_slice(),
-        [EngineEvent::OrderPlaced { price: p, .. }] if *p == price("100.12345678")
-    ));
-
-    let ev2 = engine.process(limit(
-        2,
-        1,
-        OrderSide::Buy,
-        5,
-        "0.00000001",
-        TimeInForce::GTC,
-        false,
-    ));
-    assert!(matches!(
-        ev2.as_slice(),
-        [EngineEvent::OrderPlaced { price: p, .. }] if *p == price("0.00000001")
-    ));
 }
 
 #[test]
@@ -240,7 +187,7 @@ fn post_only_rules_on_both_sides_and_non_gtc_tifs() {
             amount: Amount(10),
             order_type: OrderType::Limit {
                 post_only: true,
-                price: price("100.00"),
+                price: price(10_000),
                 tif: TimeInForce::IOC,
             },
         },
@@ -251,7 +198,7 @@ fn post_only_rules_on_both_sides_and_non_gtc_tifs() {
             amount: Amount(10),
             order_type: OrderType::Limit {
                 post_only: true,
-                price: price("100.00"),
+                price: price(10_000),
                 tif: TimeInForce::FOK,
             },
         },
@@ -273,15 +220,15 @@ fn post_only_rules_on_both_sides_and_non_gtc_tifs() {
     }
 
     // Seed BBO: best bid 99.50, best ask 100.50
-    engine.process(limit(10, 1, OrderSide::Buy, 10, "99.50", TimeInForce::GTC, true));
-    engine.process(limit(11, 2, OrderSide::Sell, 10, "100.50", TimeInForce::GTC, true));
+    engine.process(limit(10, 1, OrderSide::Buy, 10, 9_950, TimeInForce::GTC, true));
+    engine.process(limit(11, 2, OrderSide::Sell, 10, 10_050, TimeInForce::GTC, true));
 
     // Crossing or equal to BBO must be rejected for PostOnly.
     for (id, side, p) in [
-        (12, OrderSide::Buy, "100.50"),
-        (13, OrderSide::Buy, "100.60"),
-        (14, OrderSide::Sell, "99.50"),
-        (15, OrderSide::Sell, "99.40"),
+        (12, OrderSide::Buy, 10_050),
+        (13, OrderSide::Buy, 10_060),
+        (14, OrderSide::Sell, 9_950),
+        (15, OrderSide::Sell, 9_940),
     ] {
         let ev = engine.process(limit(id, 3, side, 5, p, TimeInForce::GTC, true));
         assert!(matches!(
@@ -294,13 +241,13 @@ fn post_only_rules_on_both_sides_and_non_gtc_tifs() {
     }
 
     // Strictly inside spread must succeed.
-    let ev_bid = engine.process(limit(16, 3, OrderSide::Buy, 5, "100.49", TimeInForce::GTC, true));
-    let ev_ask = engine.process(limit(17, 3, OrderSide::Sell, 5, "100.50", TimeInForce::GTC, true));
+    let ev_bid = engine.process(limit(16, 3, OrderSide::Buy, 5, 10_049, TimeInForce::GTC, true));
+    let ev_ask = engine.process(limit(17, 3, OrderSide::Sell, 5, 10_050, TimeInForce::GTC, true));
     assert!(matches!(ev_bid.as_slice(), [EngineEvent::OrderPlaced { .. }]));
     assert!(matches!(ev_ask.as_slice(), [EngineEvent::OrderPlaced { .. }]));
 
     // Ensure non-post-only IOC on empty side still cancels rather than rejects.
-    let ev_ioc = engine.process(limit(18, 3, OrderSide::Buy, 5, "90.00", TimeInForce::IOC, false));
+    let ev_ioc = engine.process(limit(18, 3, OrderSide::Buy, 5, 9_000, TimeInForce::IOC, false));
     assert!(matches!(
         ev_ioc.as_slice(),
         [EngineEvent::OrderCancelled {
@@ -311,25 +258,15 @@ fn post_only_rules_on_both_sides_and_non_gtc_tifs() {
 }
 
 #[test]
-fn custom_price_scale_and_tick_size_validation_and_matching() {
+fn tick_size_and_lot_size_validation_and_matching() {
     let mut engine: MatchEngine = MatchEngine::new(
         EngineConfig::default()
-            .with_price_scale(2)
-            .with_tick_size(price("0.25")),
+            .with_tick_size(price(25))
+            .with_lot_size(Amount(5)),
     );
 
-    // Too many decimals (> price_scale=2) -> InvalidPrice
-    let bad_scale = engine.process(limit(1, 1, OrderSide::Sell, 10, "100.255", TimeInForce::GTC, false));
-    assert!(matches!(
-        bad_scale.as_slice(),
-        [EngineEvent::OrderRejected {
-            reason: RejectReason::InvalidPrice,
-            ..
-        }]
-    ));
-
-    // Fits scale=2, but not multiple of tick_size=0.25 -> InvalidTickSize
-    let bad_tick = engine.process(limit(2, 1, OrderSide::Sell, 10, "100.10", TimeInForce::GTC, false));
+    // Not multiple of tick_size=25 -> InvalidTickSize
+    let bad_tick = engine.process(limit(1, 1, OrderSide::Sell, 10, 10_010, TimeInForce::GTC, false));
     assert!(matches!(
         bad_tick.as_slice(),
         [EngineEvent::OrderRejected {
@@ -338,55 +275,93 @@ fn custom_price_scale_and_tick_size_validation_and_matching() {
         }]
     ));
 
-    // Zero price must still return InvalidPrice (not InvalidTickSize)
-    let zero_price = engine.process(limit(20, 1, OrderSide::Sell, 10, "0", TimeInForce::GTC, false));
+    // Not multiple of lot_size=5 -> InvalidLotSize
+    let bad_lot = engine.process(limit(2, 1, OrderSide::Sell, 7, 10_025, TimeInForce::GTC, false));
     assert!(matches!(
-        zero_price.as_slice(),
+        bad_lot.as_slice(),
         [EngineEvent::OrderRejected {
-            reason: RejectReason::InvalidPrice,
+            reason: RejectReason::InvalidLotSize,
             ..
         }]
     ));
 
-    // Valid tick_size multiple places and matches accurately
-    let placed = engine.process(limit(3, 1, OrderSide::Sell, 10, "100.25", TimeInForce::GTC, false));
+    // Zero or over MAX_ORDER must still return InvalidPrice / InvalidAmount (not step error)
+    for (id, amt, p, expected) in [
+        (20, 10, 0, RejectReason::InvalidPrice),
+        (21, 10, u128::from(u64::MAX) + 1, RejectReason::InvalidPrice),
+        (22, 0, 10_025, RejectReason::InvalidAmount),
+        (23, u128::from(u64::MAX) + 1, 10_025, RejectReason::InvalidAmount),
+    ] {
+        let ev = engine.process(limit(id, 1, OrderSide::Sell, amt, p, TimeInForce::GTC, false));
+        assert!(
+            matches!(
+                ev.as_slice(),
+                [EngineEvent::OrderRejected { reason, .. }] if *reason == expected
+            ),
+            "expected {expected:?} for amt={amt}, p={p}, got {ev:?}"
+        );
+    }
+
+    // Valid tick_size and lot_size multiple places and matches accurately
+    let placed = engine.process(limit(3, 1, OrderSide::Sell, 15, 10_025, TimeInForce::GTC, false));
     assert!(matches!(
         placed.as_slice(),
-        [EngineEvent::OrderPlaced { price: p, .. }] if *p == price("100.25")
+        [EngineEvent::OrderPlaced { price: p, .. }] if *p == price(10_025)
     ));
 
-    let matched = engine.process(limit(4, 2, OrderSide::Buy, 4, "100.50", TimeInForce::GTC, false));
+    // Amend checks both lot_size and tick_size
+    let bad_amend_lot = engine.amend_order(AmendOrder {
+        client_order_id: cid(3),
+        new_amount: Some(Amount(6)),
+        new_price: None,
+        post_only: false,
+    });
+    assert!(matches!(
+        bad_amend_lot.as_slice(),
+        [EngineEvent::OrderRejected {
+            reason: RejectReason::InvalidLotSize,
+            ..
+        }]
+    ));
+
+    let matched = engine.process(limit(4, 2, OrderSide::Buy, 5, 10_050, TimeInForce::GTC, false));
     assert!(matches!(
         matched.as_slice(),
-        [EngineEvent::TradeExecuted(t)] if t.price == price("100.25") && t.amount == Amount(4)
+        [EngineEvent::TradeExecuted(t)] if t.price == price(10_025) && t.amount == Amount(5)
     ));
 
-    // Market order still bypasses price/tick checks
-    let mkt = engine.process(market(5, 2, OrderSide::Buy, 6));
+    // Market order bypasses tick_size, still enforces lot_size
+    let bad_mkt_lot = engine.process(market(5, 2, OrderSide::Buy, 3));
+    assert!(matches!(
+        bad_mkt_lot.as_slice(),
+        [EngineEvent::OrderRejected {
+            reason: RejectReason::InvalidLotSize,
+            ..
+        }]
+    ));
+
+    let mkt = engine.process(market(6, 2, OrderSide::Buy, 10));
     assert!(matches!(
         mkt.as_slice(),
-        [EngineEvent::TradeExecuted(t)] if t.price == price("100.25") && t.amount == Amount(6)
+        [EngineEvent::TradeExecuted(t)] if t.price == price(10_025) && t.amount == Amount(10)
     ));
 }
 
 #[test]
 fn rejects_invalid_engine_configs() {
-    let bad_scale: Result<MatchEngine, _> =
-        MatchEngine::try_new(EngineConfig::default().with_price_scale(MAX_PRICE_SCALE + 1));
-    assert!(matches!(
-        bad_scale,
-        Err(EngineConfigError::InvalidPriceScale(_))
-    ));
-
-    for bad_tick in ["0", "-0.01", "0.001"] {
-        let res: Result<MatchEngine, _> = MatchEngine::try_new(
-            EngineConfig::default()
-                .with_price_scale(2)
-                .with_tick_size(price(bad_tick)),
-        );
+    for bad in [0u128, u128::from(u64::MAX) + 1, u128::MAX] {
+        let bad_tick: Result<MatchEngine, _> =
+            MatchEngine::try_new(EngineConfig::default().with_tick_size(Price(bad)));
         assert!(
-            matches!(res, Err(EngineConfigError::InvalidTickSize)),
-            "expected InvalidTickSize for {bad_tick}"
+            matches!(bad_tick, Err(EngineConfigError::InvalidTickSize)),
+            "expected InvalidTickSize for {bad}"
+        );
+
+        let bad_lot: Result<MatchEngine, _> =
+            MatchEngine::try_new(EngineConfig::default().with_lot_size(Amount(bad)));
+        assert!(
+            matches!(bad_lot, Err(EngineConfigError::InvalidLotSize)),
+            "expected InvalidLotSize for {bad}"
         );
     }
 }

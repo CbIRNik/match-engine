@@ -11,8 +11,7 @@ use crate::{
         contract::Engine,
         external::{
             AmendOrder, ClientOrderId, EngineConfig, EngineConfigError, EngineEvent, IncomingOrder,
-            MAX_PRICE_SCALE, Price, Trade, core_price_to_decimal, decimal_to_core_price,
-            to_core_amend, to_core_order,
+            Trade, to_core_amend, to_core_order,
         },
         id_map::OrderIdMap,
         public_data::{Bbo, OrderBookSnapshot, PriceLevel},
@@ -20,13 +19,14 @@ use crate::{
     core::{
         CoreEngine,
         contract::Core,
-        types::{Amount, CoreConfig, CoreEvent, Price as CorePrice, RejectReason},
+        types::{Amount, CoreConfig, CoreEvent, FixedPoint, Price, RejectReason},
     },
 };
 
 pub struct MatchEngine<C: Core = CoreEngine> {
     pub config: EngineConfig,
-    core_tick_size: u128,
+    tick_size: Option<Price>,
+    lot_size: Option<Amount>,
     core: C,
     id_map: OrderIdMap,
 }
@@ -37,31 +37,28 @@ impl Default for MatchEngine {
     }
 }
 
+fn normalize_step<T: FixedPoint>(step: Option<T>, err: EngineConfigError) -> Result<Option<T>, EngineConfigError> {
+    match step {
+        None => Ok(None),
+        Some(value) if !value.is_valid_order() => Err(err),
+        Some(value) if value == T::ONE => Ok(None),
+        Some(value) => Ok(Some(value)),
+    }
+}
+
 impl<C: Core> MatchEngine<C> {
     pub fn new(config: EngineConfig) -> Self {
         Self::try_new(config).expect("invalid EngineConfig")
     }
 
     pub fn try_new(config: EngineConfig) -> Result<Self, EngineConfigError> {
-        if config.price_scale > MAX_PRICE_SCALE {
-            return Err(EngineConfigError::InvalidPriceScale(config.price_scale));
-        }
-
-        let core_tick_size = match config.tick_size {
-            None => 1,
-            Some(tick) => {
-                let core_tick = decimal_to_core_price(tick, config.price_scale)
-                    .map_err(|_| EngineConfigError::InvalidTickSize)?;
-                if !core_tick.is_positive() {
-                    return Err(EngineConfigError::InvalidTickSize);
-                }
-                core_tick.raw()
-            }
-        };
+        let tick_size = normalize_step(config.tick_size, EngineConfigError::InvalidTickSize)?;
+        let lot_size = normalize_step(config.lot_size, EngineConfigError::InvalidLotSize)?;
 
         Ok(Self {
             config,
-            core_tick_size,
+            tick_size,
+            lot_size,
             core: C::new(CoreConfig::from(&config)),
             id_map: OrderIdMap::new(),
         })
@@ -72,7 +69,7 @@ impl<C: Core> MatchEngine<C> {
         if self.id_map.contains_client(client_order_id) {
             return Self::reject_event(client_order_id, RejectReason::DuplicateClientOrderId);
         }
-        let core_order = match to_core_order(&order, self.config.price_scale, self.core_tick_size) {
+        let core_order = match to_core_order(&order, self.tick_size, self.lot_size) {
             Ok(core_order) => core_order,
             Err(reason) => return Self::reject_event(client_order_id, reason),
         };
@@ -86,7 +83,7 @@ impl<C: Core> MatchEngine<C> {
             return SmallVec::new();
         };
 
-        let core_amend = match to_core_amend(&amend, self.config.price_scale, self.core_tick_size) {
+        let core_amend = match to_core_amend(&amend, self.tick_size, self.lot_size) {
             Ok(core_amend) => core_amend,
             Err(reason) => return Self::reject_event(client_order_id, reason),
         };
@@ -117,7 +114,6 @@ impl<C: Core> MatchEngine<C> {
         client_order_id: ClientOrderId,
         core_events: SmallVec<[CoreEvent; 16]>,
     ) -> SmallVec<[EngineEvent; 16]> {
-        let price_scale = self.config.price_scale;
         let mut events = SmallVec::with_capacity(core_events.len());
         for event in core_events {
             match event {
@@ -131,7 +127,7 @@ impl<C: Core> MatchEngine<C> {
                     events.push(EngineEvent::OrderPlaced {
                         order_id: client_order_id,
                         amount,
-                        price: core_price_to_decimal(price, price_scale),
+                        price,
                         side,
                     });
                 }
@@ -144,7 +140,7 @@ impl<C: Core> MatchEngine<C> {
                     events.push(EngineEvent::OrderAmended {
                         order_id: client_order_id,
                         amount,
-                        price: core_price_to_decimal(price, price_scale),
+                        price,
                         side,
                     });
                 }
@@ -156,7 +152,7 @@ impl<C: Core> MatchEngine<C> {
                     events.push(EngineEvent::TradeExecuted(Trade {
                         amount: trade.amount,
                         buyer_id: trade.buyer_id,
-                        price: core_price_to_decimal(trade.price, price_scale),
+                        price: trade.price,
                         seller_id: trade.seller_id,
                         trade_id: trade.trade_id,
                         maker_order_id,
@@ -208,27 +204,17 @@ impl<C: Core> MatchEngine<C> {
     }
 
     pub fn best_bid(&self) -> Option<Price> {
-        self.core
-            .best_bid()
-            .map(|p| core_price_to_decimal(p, self.config.price_scale))
+        self.core.best_bid()
     }
 
     pub fn best_ask(&self) -> Option<Price> {
-        self.core
-            .best_ask()
-            .map(|p| core_price_to_decimal(p, self.config.price_scale))
+        self.core.best_ask()
     }
 
     pub fn bbo(&self) -> Bbo {
         Bbo {
-            bid: self
-                .core
-                .best_bid_level()
-                .map(|lvl| self.to_price_level(lvl)),
-            ask: self
-                .core
-                .best_ask_level()
-                .map(|lvl| self.to_price_level(lvl)),
+            bid: self.core.best_bid_level().map(Self::to_price_level),
+            ask: self.core.best_ask_level().map(Self::to_price_level),
         }
     }
 
@@ -238,22 +224,19 @@ impl<C: Core> MatchEngine<C> {
                 .core
                 .bid_levels()
                 .take(limit)
-                .map(|lvl| self.to_price_level(lvl))
+                .map(Self::to_price_level)
                 .collect(),
             asks: self
                 .core
                 .ask_levels()
                 .take(limit)
-                .map(|lvl| self.to_price_level(lvl))
+                .map(Self::to_price_level)
                 .collect(),
         }
     }
 
-    fn to_price_level(&self, (price, amount): (CorePrice, Amount)) -> PriceLevel {
-        PriceLevel {
-            price: core_price_to_decimal(price, self.config.price_scale),
-            amount,
-        }
+    fn to_price_level((price, amount): (Price, Amount)) -> PriceLevel {
+        PriceLevel { price, amount }
     }
 
     pub(crate) fn core(&self) -> &C {

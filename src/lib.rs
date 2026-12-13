@@ -5,8 +5,8 @@ pub use crate::adapter::{
     MatchEngine,
     contract::Engine,
     external::{
-        AmendOrder, ClientOrderId, DEFAULT_PRICE_SCALE, EngineConfig, EngineConfigError,
-        EngineEvent, IncomingOrder, MAX_PRICE_SCALE, OrderType, Price, Trade,
+        AmendOrder, ClientOrderId, EngineConfig, EngineConfigError, EngineEvent, IncomingOrder,
+        OrderType, Trade,
     },
     logger::{Log, LogDiff, Logger, TestReport},
     public_data::{Bbo, OrderBookSnapshot, PriceLevel, PublicTrade},
@@ -14,6 +14,7 @@ pub use crate::adapter::{
 pub use crate::core::{
     sequential::TradeId,
     types::{
-        Amount, CancelReason, FixedPoint, OrderSide, RejectReason, SelfTradeAction, TimeInForce,
+        Amount, CancelReason, FixedPoint, OrderSide, Price, RejectReason, SelfTradeAction,
+        TimeInForce,
     },
 };

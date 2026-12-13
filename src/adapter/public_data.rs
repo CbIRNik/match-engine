@@ -1,10 +1,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    adapter::external::{Price, Trade},
+    adapter::external::Trade,
     core::{
         sequential::TradeId,
-        types::{Amount, OrderSide},
+        types::{Amount, OrderSide, Price},
     },
 };
 

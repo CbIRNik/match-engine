@@ -6,10 +6,7 @@ use uuid::Uuid;
 use crate::{
     adapter::{
         MatchEngine,
-        external::{
-            ClientOrderId, DEFAULT_PRICE_SCALE, EngineEvent, IncomingOrder, OrderType, Price, Trade,
-            core_price_to_decimal,
-        },
+        external::{ClientOrderId, EngineEvent, IncomingOrder, OrderType, Trade},
     },
     core::{
         CoreEngine,
@@ -18,7 +15,7 @@ use crate::{
         policies::PolicyChecker,
         sequential::TradeId,
         storage::BookSide,
-        types::{Amount, BookOrder, OrderSide, Price as CorePrice, PriceKey},
+        types::{BookOrder, OrderSide, Price, PriceKey},
     },
 };
 
@@ -61,32 +58,6 @@ fn fmt_trade_id(trade_id: TradeId) -> String {
     }
 }
 
-fn fmt_amount(amount: Amount) -> String {
-    let raw = amount.raw();
-    let whole = raw / 1_000_000;
-    let frac = raw % 1_000_000;
-    if frac == 0 {
-        whole.to_string()
-    } else {
-        format!("{whole}.{frac:06}")
-            .trim_end_matches('0')
-            .to_string()
-    }
-}
-
-fn fmt_price(price: Price) -> String {
-    let norm = price.0.normalize();
-    if norm.scale() < 2 && !norm.is_zero() {
-        format!("{norm:.2}")
-    } else {
-        norm.to_string()
-    }
-}
-
-fn fmt_core_price(price: CorePrice, price_scale: u32) -> String {
-    fmt_price(core_price_to_decimal(price, price_scale))
-}
-
 fn fmt_side(side: OrderSide) -> &'static str {
     match side {
         OrderSide::Buy => "BUY ",
@@ -103,7 +74,7 @@ fn fmt_order_type(order_type: &OrderType) -> String {
             tif,
         } => {
             let po = if *post_only { " [POST_ONLY]" } else { "" };
-            format!("LIMIT {} {:?}{po}", fmt_price(*price), tif)
+            format!("LIMIT {price} {:?}{po}", tif)
         }
     }
 }
@@ -116,7 +87,7 @@ impl Logger for IncomingOrder {
             short_cid(self.client_order_id),
             short_uuid(self.user_id),
             fmt_side(self.side),
-            fmt_amount(self.amount),
+            self.amount,
             fmt_order_type(&self.order_type)
         );
     }
@@ -130,8 +101,8 @@ impl Logger for BookOrder {
             self.order_id.epoch,
             self.order_id.seq,
             short_uuid(self.user_id),
-            fmt_amount(self.amount),
-            fmt_core_price(self.price, DEFAULT_PRICE_SCALE)
+            self.amount,
+            self.price
         );
     }
 }
@@ -142,8 +113,8 @@ impl Logger for Trade {
             out,
             "     * TRADE {:<3}: {} @ {}  (maker cid:{} <- taker cid:{}, buyer [{}], seller [{}])",
             fmt_trade_id(self.trade_id),
-            fmt_amount(self.amount),
-            fmt_price(self.price),
+            self.amount,
+            self.price,
             short_cid(self.maker_order_id),
             short_cid(self.taker_order_id),
             short_uuid(self.buyer_id),
@@ -165,8 +136,8 @@ impl Logger for EngineEvent {
                     out,
                     "     + PLACED {} {} @ {} (cid:{})",
                     fmt_side(*side).trim(),
-                    fmt_amount(*amount),
-                    fmt_price(*price),
+                    amount,
+                    price,
                     short_cid(*order_id)
                 );
             }
@@ -180,8 +151,8 @@ impl Logger for EngineEvent {
                     out,
                     "     ~ AMENDED {} {} @ {} (cid:{})",
                     fmt_side(*side).trim(),
-                    fmt_amount(*amount),
-                    fmt_price(*price),
+                    amount,
+                    price,
                     short_cid(*order_id)
                 );
             }
@@ -194,7 +165,7 @@ impl Logger for EngineEvent {
                 let _ = writeln!(
                     out,
                     "     x CANCELLED ({reason}, left={})",
-                    fmt_amount(*remaining_amount)
+                    remaining_amount
                 );
             }
             EngineEvent::OrderRejected { reason, .. } => {
@@ -220,7 +191,7 @@ impl<K: PriceKey> Logger for BookSide<K> {
     fn log_to(&self, out: &mut String) {
         let best = self
             .best_price()
-            .map(|p| fmt_core_price(p, DEFAULT_PRICE_SCALE))
+            .map(|p| p.to_string())
             .unwrap_or_else(|| "-".to_string());
         let _ = writeln!(out, "  BOOK_SIDE best={best}");
         for order in self.iter() {
@@ -267,13 +238,12 @@ impl<C: Core> MatchEngine<C> {
     fn log_book_side_orders<'a>(
         &self,
         label: &str,
-        best: Option<CorePrice>,
+        best: Option<Price>,
         orders: impl Iterator<Item = &'a BookOrder>,
         out: &mut String,
     ) {
-        let scale = self.config.price_scale;
         let best = best
-            .map(|p| fmt_core_price(p, scale))
+            .map(|p| p.to_string())
             .unwrap_or_else(|| "-".to_string());
         let _ = writeln!(out, "{label}:  BOOK_SIDE best={best}");
         for order in orders {
@@ -289,8 +259,8 @@ impl<C: Core> MatchEngine<C> {
                 order.order_id.seq,
                 cid,
                 short_uuid(order.user_id),
-                fmt_amount(order.amount),
-                fmt_core_price(order.price, scale)
+                order.amount,
+                order.price
             );
         }
     }
@@ -323,16 +293,15 @@ impl<C: Core> MatchEngine<C> {
         let events = self.process(order);
         events.as_slice().log_to(out);
 
-        let scale = self.config.price_scale;
         let best_bid = self
             .core()
             .best_bid()
-            .map(|p| fmt_core_price(p, scale))
+            .map(|p| p.to_string())
             .unwrap_or_else(|| "-".to_string());
         let best_ask = self
             .core()
             .best_ask()
-            .map(|p| fmt_core_price(p, scale))
+            .map(|p| p.to_string())
             .unwrap_or_else(|| "-".to_string());
         let _ = writeln!(out, "     BBO: {best_bid} x {best_ask}");
 

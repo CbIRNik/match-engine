@@ -2,7 +2,6 @@ use match_engine::{
     Amount, CancelReason, ClientOrderId, EngineConfig, EngineEvent, IncomingOrder, MatchEngine,
     OrderSide, OrderType, Price, SelfTradeAction, TimeInForce,
 };
-use rust_decimal::Decimal;
 use uuid::Uuid;
 
 fn cid(id: u128) -> ClientOrderId {
@@ -13,8 +12,8 @@ fn user(id: u128) -> Uuid {
     Uuid::from_u128(0x4000_0000 + id)
 }
 
-fn price(s: &str) -> Price {
-    Price(s.parse::<Decimal>().unwrap())
+fn price(ticks: u128) -> Price {
+    Price(ticks)
 }
 
 fn limit(
@@ -22,7 +21,7 @@ fn limit(
     uid: u128,
     side: OrderSide,
     amount: u128,
-    p: &str,
+    p: u128,
     tif: TimeInForce,
 ) -> IncomingOrder {
     IncomingOrder {
@@ -53,11 +52,11 @@ fn price_time_priority_on_both_sides_and_buyer_seller_roles() {
     let mut engine = MatchEngine::default();
 
     // Asks: user 1 @ 100.20 (first), user 2 @ 100.20 (second), user 3 @ 100.10 (best price)
-    engine.process(limit(1, 1, OrderSide::Sell, 10, "100.20", TimeInForce::GTC));
-    engine.process(limit(2, 2, OrderSide::Sell, 10, "100.20", TimeInForce::GTC));
-    engine.process(limit(3, 3, OrderSide::Sell, 5, "100.10", TimeInForce::GTC));
+    engine.process(limit(1, 1, OrderSide::Sell, 10, 10_020, TimeInForce::GTC));
+    engine.process(limit(2, 2, OrderSide::Sell, 10, 10_020, TimeInForce::GTC));
+    engine.process(limit(3, 3, OrderSide::Sell, 5, 10_010, TimeInForce::GTC));
 
-    let buy_events = engine.process(limit(4, 9, OrderSide::Buy, 18, "100.20", TimeInForce::GTC));
+    let buy_events = engine.process(limit(4, 9, OrderSide::Buy, 18, 10_020, TimeInForce::GTC));
     assert_eq!(buy_events.len(), 3);
 
     match &buy_events[0] {
@@ -67,7 +66,7 @@ fn price_time_priority_on_both_sides_and_buyer_seller_roles() {
             assert_eq!(t.taker_order_id, cid(4));
             assert_eq!(t.buyer_id, user(9));
             assert_eq!(t.seller_id, user(3));
-            assert_eq!(t.price, price("100.10"));
+            assert_eq!(t.price, price(10_010));
             assert_eq!(t.amount, Amount(5));
         }
         other => panic!("expected trade 0, got {other:?}"),
@@ -77,7 +76,7 @@ fn price_time_priority_on_both_sides_and_buyer_seller_roles() {
             assert_eq!(t.trade_id.seq, 1);
             assert_eq!(t.maker_order_id, cid(1));
             assert_eq!(t.amount, Amount(10));
-            assert_eq!(t.price, price("100.20"));
+            assert_eq!(t.price, price(10_020));
         }
         other => panic!("expected trade 1, got {other:?}"),
     }
@@ -86,15 +85,15 @@ fn price_time_priority_on_both_sides_and_buyer_seller_roles() {
             assert_eq!(t.trade_id.seq, 2);
             assert_eq!(t.maker_order_id, cid(2));
             assert_eq!(t.amount, Amount(3));
-            assert_eq!(t.price, price("100.20"));
+            assert_eq!(t.price, price(10_020));
         }
         other => panic!("expected trade 2, got {other:?}"),
     }
 
     // Now test Bids FIFO & Sell aggressor roles
-    engine.process(limit(5, 4, OrderSide::Buy, 6, "99.50", TimeInForce::GTC));
-    engine.process(limit(6, 5, OrderSide::Buy, 6, "99.50", TimeInForce::GTC));
-    engine.process(limit(7, 6, OrderSide::Buy, 4, "99.80", TimeInForce::GTC));
+    engine.process(limit(5, 4, OrderSide::Buy, 6, 9_950, TimeInForce::GTC));
+    engine.process(limit(6, 5, OrderSide::Buy, 6, 9_950, TimeInForce::GTC));
+    engine.process(limit(7, 6, OrderSide::Buy, 4, 9_980, TimeInForce::GTC));
 
     let sell_events = engine.process(market(8, 10, OrderSide::Sell, 12));
     assert_eq!(sell_events.len(), 3);
@@ -103,7 +102,7 @@ fn price_time_priority_on_both_sides_and_buyer_seller_roles() {
             assert_eq!(t.maker_order_id, cid(7));
             assert_eq!(t.buyer_id, user(6));
             assert_eq!(t.seller_id, user(10));
-            assert_eq!(t.price, price("99.80"));
+            assert_eq!(t.price, price(9_980));
             assert_eq!(t.amount, Amount(4));
         }
         other => panic!("expected sell trade 0, got {other:?}"),
@@ -138,12 +137,12 @@ fn market_sell_partial_and_empty_book() {
         }] if *order_id == cid(1) && *remaining_amount == Amount(10)
     ));
 
-    engine.process(limit(2, 2, OrderSide::Buy, 7, "50.00", TimeInForce::GTC));
+    engine.process(limit(2, 2, OrderSide::Buy, 7, 5_000, TimeInForce::GTC));
     let partial = engine.process(market(3, 1, OrderSide::Sell, 10));
     assert_eq!(partial.len(), 2);
     assert!(matches!(
         &partial[0],
-        EngineEvent::TradeExecuted(t) if t.amount == Amount(7) && t.price == price("50.00")
+        EngineEvent::TradeExecuted(t) if t.amount == Amount(7) && t.price == price(5_000)
     ));
     assert!(matches!(
         &partial[1],
@@ -158,13 +157,13 @@ fn market_sell_partial_and_empty_book() {
 #[test]
 fn crossing_gtc_places_remainder_at_aggressor_price() {
     let mut engine = MatchEngine::default();
-    engine.process(limit(1, 1, OrderSide::Sell, 4, "100.00", TimeInForce::GTC));
+    engine.process(limit(1, 1, OrderSide::Sell, 4, 10_000, TimeInForce::GTC));
 
-    let ev = engine.process(limit(2, 2, OrderSide::Buy, 10, "101.00", TimeInForce::GTC));
+    let ev = engine.process(limit(2, 2, OrderSide::Buy, 10, 10_100, TimeInForce::GTC));
     assert_eq!(ev.len(), 2);
     assert!(matches!(
         &ev[0],
-        EngineEvent::TradeExecuted(t) if t.amount == Amount(4) && t.price == price("100.00")
+        EngineEvent::TradeExecuted(t) if t.amount == Amount(4) && t.price == price(10_000)
     ));
     assert!(matches!(
         &ev[1],
@@ -173,14 +172,14 @@ fn crossing_gtc_places_remainder_at_aggressor_price() {
             amount,
             price: p,
             side: OrderSide::Buy
-        } if *order_id == cid(2) && *amount == Amount(6) && *p == price("101.00")
+        } if *order_id == cid(2) && *amount == Amount(6) && *p == price(10_100)
     ));
 
     // Confirm the remaining 6 units rest at 101.00
     let hit = engine.process(market(3, 3, OrderSide::Sell, 6));
     assert!(matches!(
         hit.as_slice(),
-        [EngineEvent::TradeExecuted(t)] if t.maker_order_id == cid(2) && t.price == price("101.00") && t.amount == Amount(6)
+        [EngineEvent::TradeExecuted(t)] if t.maker_order_id == cid(2) && t.price == price(10_100) && t.amount == Amount(6)
     ));
 }
 
@@ -191,12 +190,12 @@ fn fok_multi_level_fill_and_atomic_shortage_preservation() {
         ..EngineConfig::default()
     });
 
-    engine.process(limit(1, 1, OrderSide::Sell, 5, "100.00", TimeInForce::GTC));
-    engine.process(limit(2, 2, OrderSide::Sell, 7, "100.50", TimeInForce::GTC));
-    engine.process(limit(3, 3, OrderSide::Sell, 10, "101.00", TimeInForce::GTC));
+    engine.process(limit(1, 1, OrderSide::Sell, 5, 10_000, TimeInForce::GTC));
+    engine.process(limit(2, 2, OrderSide::Sell, 7, 10_050, TimeInForce::GTC));
+    engine.process(limit(3, 3, OrderSide::Sell, 10, 10_100, TimeInForce::GTC));
 
     // Limit 100.50 covers 12 units (5 + 7); asking 13 must leave book untouched.
-    let miss_by_one = engine.process(limit(4, 9, OrderSide::Buy, 13, "100.50", TimeInForce::FOK));
+    let miss_by_one = engine.process(limit(4, 9, OrderSide::Buy, 13, 10_050, TimeInForce::FOK));
     assert!(matches!(
         miss_by_one.as_slice(),
         [EngineEvent::OrderCancelled {
@@ -207,7 +206,7 @@ fn fok_multi_level_fill_and_atomic_shortage_preservation() {
     ));
 
     // Exact 12 @ 100.50 must fill across both levels atomically.
-    let exact_hit = engine.process(limit(5, 9, OrderSide::Buy, 12, "100.50", TimeInForce::FOK));
+    let exact_hit = engine.process(limit(5, 9, OrderSide::Buy, 12, 10_050, TimeInForce::FOK));
     assert_eq!(exact_hit.len(), 2);
     assert!(matches!(
         &exact_hit[0],

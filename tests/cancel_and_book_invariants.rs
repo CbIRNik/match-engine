@@ -5,7 +5,6 @@ use match_engine::{
     IncomingOrder, MatchEngine, OrderSide, OrderType, Price, RejectReason, SelfTradeAction,
     TimeInForce,
 };
-use rust_decimal::Decimal;
 use uuid::Uuid;
 
 fn cid(id: u128) -> ClientOrderId {
@@ -16,8 +15,8 @@ fn user(id: u128) -> Uuid {
     Uuid::from_u128(0x6000_0000 + id)
 }
 
-fn price(s: &str) -> Price {
-    Price(s.parse::<Decimal>().unwrap())
+fn price(ticks: u128) -> Price {
+    Price(ticks)
 }
 
 fn limit(
@@ -25,7 +24,7 @@ fn limit(
     uid: u128,
     side: OrderSide,
     amount: u128,
-    p: &str,
+    p: u128,
     tif: TimeInForce,
     post_only: bool,
 ) -> IncomingOrder {
@@ -53,7 +52,7 @@ fn cancel_head_middle_tail_preserves_fifo_order() {
             id,
             OrderSide::Sell,
             10,
-            "100.00",
+            10_000,
             TimeInForce::GTC,
             false,
         ));
@@ -80,7 +79,7 @@ fn cancel_head_middle_tail_preserves_fifo_order() {
         99,
         OrderSide::Buy,
         20,
-        "100.00",
+        10_000,
         TimeInForce::GTC,
         false,
     ));
@@ -108,7 +107,7 @@ fn cancel_after_partial_fill_reports_remaining_and_updates_bbo() {
         1,
         OrderSide::Sell,
         15,
-        "100.00",
+        10_000,
         TimeInForce::GTC,
         false,
     ));
@@ -117,7 +116,7 @@ fn cancel_after_partial_fill_reports_remaining_and_updates_bbo() {
         2,
         OrderSide::Sell,
         10,
-        "102.00",
+        10_200,
         TimeInForce::GTC,
         false,
     ));
@@ -128,7 +127,7 @@ fn cancel_after_partial_fill_reports_remaining_and_updates_bbo() {
         3,
         OrderSide::Buy,
         6,
-        "100.00",
+        10_000,
         TimeInForce::IOC,
         false,
     ));
@@ -150,7 +149,7 @@ fn cancel_after_partial_fill_reports_remaining_and_updates_bbo() {
         4,
         OrderSide::Buy,
         5,
-        "101.00",
+        10_100,
         TimeInForce::GTC,
         true,
     ));
@@ -162,7 +161,7 @@ fn cancel_after_partial_fill_reports_remaining_and_updates_bbo() {
         4,
         OrderSide::Buy,
         5,
-        "102.00",
+        10_200,
         TimeInForce::GTC,
         true,
     ));
@@ -186,7 +185,7 @@ fn cancel_updates_fok_liquidity_accurately() {
         1,
         OrderSide::Sell,
         10,
-        "100.00",
+        10_000,
         TimeInForce::GTC,
         false,
     ));
@@ -195,7 +194,7 @@ fn cancel_updates_fok_liquidity_accurately() {
         2,
         OrderSide::Sell,
         10,
-        "100.00",
+        10_000,
         TimeInForce::GTC,
         false,
     ));
@@ -207,7 +206,7 @@ fn cancel_updates_fok_liquidity_accurately() {
         9,
         OrderSide::Buy,
         11,
-        "100.00",
+        10_000,
         TimeInForce::FOK,
         false,
     ));
@@ -224,7 +223,7 @@ fn cancel_updates_fok_liquidity_accurately() {
         9,
         OrderSide::Buy,
         10,
-        "100.00",
+        10_000,
         TimeInForce::FOK,
         false,
     ));
@@ -243,7 +242,7 @@ fn duplicate_client_order_id_does_not_orphan_existing_order() {
         amount: Amount(10),
         order_type: OrderType::Limit {
             post_only: false,
-            price: price("100.00"),
+            price: price(10_000),
             tif: TimeInForce::GTC,
         },
     };
@@ -254,7 +253,7 @@ fn duplicate_client_order_id_does_not_orphan_existing_order() {
         amount: Amount(20),
         order_type: OrderType::Limit {
             post_only: false,
-            price: price("101.00"),
+            price: price(10_100),
             tif: TimeInForce::GTC,
         },
     };
@@ -299,7 +298,7 @@ struct RefOrder {
     cid: ClientOrderId,
     user_id: Uuid,
     side: OrderSide,
-    price: Decimal,
+    price: u128,
     amount: u128,
 }
 
@@ -318,7 +317,7 @@ impl NaiveBook {
         }
     }
 
-    fn best_price(&self, side: OrderSide) -> Option<Decimal> {
+    fn best_price(&self, side: OrderSide) -> Option<u128> {
         let iter = self.orders.iter().filter(|o| match (side, o.side) {
             (OrderSide::Buy, OrderSide::Buy) => true,
             (OrderSide::Sell, OrderSide::Sell) => true,
@@ -339,20 +338,19 @@ impl NaiveBook {
         }
 
         let (is_market, post_only, raw_price, tif) = match incoming.order_type {
-            OrderType::Market => (true, false, Decimal::ZERO, TimeInForce::IOC),
+            OrderType::Market => (true, false, 0, TimeInForce::IOC),
             OrderType::Limit {
                 post_only,
                 price: p,
                 tif,
             } => {
-                let norm = p.0.normalize();
-                if norm.is_sign_negative() || norm.scale() > 8 || norm.is_zero() {
+                if p.raw() == 0 || p.raw() > u128::from(u64::MAX) {
                     return vec![EngineEvent::OrderRejected {
                         order_id: incoming.client_order_id,
                         reason: RejectReason::InvalidPrice,
                     }];
                 }
-                (false, post_only, norm, tif)
+                (false, post_only, p.raw(), tif)
             }
         };
 
@@ -529,13 +527,13 @@ fn events_signature(events: &[EngineEvent]) -> Vec<String> {
                 amount,
                 price,
                 side,
-            } => format!("PLACED:{order_id}:{}:{}:{side:?}", amount.raw(), price.0.normalize()),
+            } => format!("PLACED:{order_id}:{}:{}:{side:?}", amount.raw(), price.raw()),
             EngineEvent::OrderAmended {
                 order_id,
                 amount,
                 price,
                 side,
-            } => format!("AMENDED:{order_id}:{}:{}:{side:?}", amount.raw(), price.0.normalize()),
+            } => format!("AMENDED:{order_id}:{}:{}:{side:?}", amount.raw(), price.raw()),
             EngineEvent::TradeExecuted(t) => format!(
                 "TRADE:{}:{}:{}:{}:{}:{}:{}",
                 t.trade_id.seq,
@@ -544,7 +542,7 @@ fn events_signature(events: &[EngineEvent]) -> Vec<String> {
                 t.buyer_id,
                 t.seller_id,
                 t.amount.raw(),
-                t.price.0.normalize()
+                t.price.raw()
             ),
             EngineEvent::OrderCancelled {
                 order_id,
@@ -596,7 +594,7 @@ fn differential_test_matches_reference_book_across_2500_random_ops() {
             OrderSide::Sell
         };
         let uid = ((next_u64() >> 16) % 6) + 1; // Only 6 users -> frequent STP Skip interactions
-        let cents = 9_985 + (((next_u64() >> 16) % 30) as i64);
+        let cents = 9_985 + (((next_u64() >> 16) % 30) as u128);
         let amt = (((next_u64() >> 16) % 12) + 1) as u128 * 1_000_000;
 
         let order_type = if roll < 40 {
@@ -610,7 +608,7 @@ fn differential_test_matches_reference_book_across_2500_random_ops() {
             let post_only = matches!(tif, TimeInForce::GTC) && ((next_u64() >> 16) % 4 == 0);
             OrderType::Limit {
                 post_only,
-                price: Price(Decimal::new(cents, 2)),
+                price: Price(cents),
                 tif,
             }
         };
@@ -661,7 +659,7 @@ fn amend_reduce_amount_preserves_fifo_and_updates_depth() {
             id,
             OrderSide::Sell,
             10,
-            "100.00",
+            10_000,
             TimeInForce::GTC,
             false,
         ));
@@ -671,7 +669,7 @@ fn amend_reduce_amount_preserves_fifo_and_updates_depth() {
     let amend_ev = engine.amend_order(AmendOrder {
         client_order_id: cid(1),
         new_amount: Some(Amount(4)),
-        new_price: Some(price("100.00")),
+        new_price: Some(price(10_000)),
         post_only: false,
     });
     assert!(matches!(
@@ -681,7 +679,7 @@ fn amend_reduce_amount_preserves_fifo_and_updates_depth() {
             amount,
             price: p,
             side: OrderSide::Sell,
-        }] if *order_id == cid(1) && *amount == Amount(4) && *p == price("100.00")
+        }] if *order_id == cid(1) && *amount == Amount(4) && *p == price(10_000)
     ));
 
     let snap = engine.depth(5);
@@ -694,7 +692,7 @@ fn amend_reduce_amount_preserves_fifo_and_updates_depth() {
         99,
         OrderSide::Buy,
         6,
-        "100.00",
+        10_000,
         TimeInForce::IOC,
         false,
     ));
@@ -720,7 +718,7 @@ fn amend_increase_or_reprice_resets_fifo_and_can_cross_spread() {
         1,
         OrderSide::Sell,
         5,
-        "100.00",
+        10_000,
         TimeInForce::GTC,
         false,
     ));
@@ -729,7 +727,7 @@ fn amend_increase_or_reprice_resets_fifo_and_can_cross_spread() {
         2,
         OrderSide::Sell,
         5,
-        "100.00",
+        10_000,
         TimeInForce::GTC,
         false,
     ));
@@ -755,7 +753,7 @@ fn amend_increase_or_reprice_resets_fifo_and_can_cross_spread() {
         99,
         OrderSide::Buy,
         5,
-        "100.00",
+        10_000,
         TimeInForce::IOC,
         false,
     ));
@@ -770,14 +768,14 @@ fn amend_increase_or_reprice_resets_fifo_and_can_cross_spread() {
         3,
         OrderSide::Buy,
         8,
-        "99.00",
+        9_900,
         TimeInForce::GTC,
         false,
     ));
     let cross_ev = engine.amend_order(AmendOrder {
         client_order_id: cid(3),
         new_amount: None,
-        new_price: Some(price("100.00")),
+        new_price: Some(price(10_000)),
         post_only: false,
     });
     assert!(matches!(
@@ -792,8 +790,8 @@ fn amend_increase_or_reprice_resets_fifo_and_can_cross_spread() {
 #[test]
 fn amend_invalid_or_post_only_violation_preserves_original_order() {
     let mut engine: MatchEngine = MatchEngine::new(EngineConfig {
-        price_scale: 2,
-        tick_size: Some(price("0.50")),
+        tick_size: Some(price(50)),
+        lot_size: Some(Amount(5)),
         ..EngineConfig::default()
     });
 
@@ -802,7 +800,7 @@ fn amend_invalid_or_post_only_violation_preserves_original_order() {
         1,
         OrderSide::Sell,
         10,
-        "101.00",
+        10_100,
         TimeInForce::GTC,
         false,
     ));
@@ -811,7 +809,7 @@ fn amend_invalid_or_post_only_violation_preserves_original_order() {
         2,
         OrderSide::Buy,
         10,
-        "100.00",
+        10_000,
         TimeInForce::GTC,
         false,
     ));
@@ -844,10 +842,24 @@ fn amend_invalid_or_post_only_violation_preserves_original_order() {
         }]
     ));
 
+    let bad_lot = engine.amend_order(AmendOrder {
+        client_order_id: cid(2),
+        new_amount: Some(Amount(7)),
+        new_price: None,
+        post_only: false,
+    });
+    assert!(matches!(
+        bad_lot.as_slice(),
+        [EngineEvent::OrderRejected {
+            reason: RejectReason::InvalidLotSize,
+            ..
+        }]
+    ));
+
     let bad_tick = engine.amend_order(AmendOrder {
         client_order_id: cid(2),
         new_amount: None,
-        new_price: Some(price("100.25")),
+        new_price: Some(price(10_025)),
         post_only: false,
     });
     assert!(matches!(
@@ -861,7 +873,7 @@ fn amend_invalid_or_post_only_violation_preserves_original_order() {
     let bad_post_only = engine.amend_order(AmendOrder {
         client_order_id: cid(2),
         new_amount: None,
-        new_price: Some(price("101.00")),
+        new_price: Some(price(10_100)),
         post_only: true,
     });
     assert!(matches!(

@@ -1,8 +1,7 @@
 use match_engine::{
-    Amount, Bbo, ClientOrderId, Engine, EngineConfig, EngineEvent, IncomingOrder, MatchEngine,
-    OrderBookSnapshot, OrderSide, OrderType, Price, PriceLevel, PublicTrade, TimeInForce,
+    Amount, Bbo, ClientOrderId, Engine, EngineEvent, IncomingOrder, MatchEngine, OrderBookSnapshot,
+    OrderSide, OrderType, Price, PriceLevel, PublicTrade, TimeInForce,
 };
-use rust_decimal::Decimal;
 use uuid::Uuid;
 
 fn cid(id: u128) -> ClientOrderId {
@@ -13,8 +12,8 @@ fn user(id: u128) -> Uuid {
     Uuid::from_u128(0xA000_0000 + id)
 }
 
-fn price(s: &str) -> Price {
-    Price(s.parse::<Decimal>().unwrap())
+fn price(ticks: u128) -> Price {
+    Price(ticks)
 }
 
 fn limit(
@@ -22,7 +21,7 @@ fn limit(
     uid: u128,
     side: OrderSide,
     amount: u128,
-    p: &str,
+    p: u128,
     tif: TimeInForce,
 ) -> IncomingOrder {
     IncomingOrder {
@@ -49,31 +48,31 @@ fn empty_book_returns_empty_bbo_and_depth() {
 
 #[test]
 fn bbo_and_depth_aggregate_levels_and_track_fills_and_cancels() {
-    let mut engine: MatchEngine = MatchEngine::new(EngineConfig::default().with_price_scale(2));
+    let mut engine = MatchEngine::default();
 
     // Bids: two orders at 100.00 (10 + 15 = 25), one at 99.50 (7), one at 98.00 (3)
-    engine.process(limit(1, 1, OrderSide::Buy, 10, "100.00", TimeInForce::GTC));
-    engine.process(limit(2, 2, OrderSide::Buy, 15, "100.00", TimeInForce::GTC));
-    engine.process(limit(3, 3, OrderSide::Buy, 7, "99.50", TimeInForce::GTC));
-    engine.process(limit(4, 4, OrderSide::Buy, 3, "98.00", TimeInForce::GTC));
+    engine.process(limit(1, 1, OrderSide::Buy, 10, 10_000, TimeInForce::GTC));
+    engine.process(limit(2, 2, OrderSide::Buy, 15, 10_000, TimeInForce::GTC));
+    engine.process(limit(3, 3, OrderSide::Buy, 7, 9_950, TimeInForce::GTC));
+    engine.process(limit(4, 4, OrderSide::Buy, 3, 9_800, TimeInForce::GTC));
 
     // Asks: one at 101.00 (5), two at 102.50 (4 + 6 = 10), one at 103.00 (8)
-    engine.process(limit(5, 5, OrderSide::Sell, 5, "101.00", TimeInForce::GTC));
-    engine.process(limit(6, 6, OrderSide::Sell, 4, "102.50", TimeInForce::GTC));
-    engine.process(limit(7, 7, OrderSide::Sell, 6, "102.50", TimeInForce::GTC));
-    engine.process(limit(8, 8, OrderSide::Sell, 8, "103.00", TimeInForce::GTC));
+    engine.process(limit(5, 5, OrderSide::Sell, 5, 10_100, TimeInForce::GTC));
+    engine.process(limit(6, 6, OrderSide::Sell, 4, 10_250, TimeInForce::GTC));
+    engine.process(limit(7, 7, OrderSide::Sell, 6, 10_250, TimeInForce::GTC));
+    engine.process(limit(8, 8, OrderSide::Sell, 8, 10_300, TimeInForce::GTC));
 
-    assert_eq!(engine.best_bid(), Some(price("100.00")));
-    assert_eq!(engine.best_ask(), Some(price("101.00")));
+    assert_eq!(engine.best_bid(), Some(price(10_000)));
+    assert_eq!(engine.best_ask(), Some(price(10_100)));
     assert_eq!(
         engine.bbo(),
         Bbo {
             bid: Some(PriceLevel {
-                price: price("100.00"),
+                price: price(10_000),
                 amount: Amount(25),
             }),
             ask: Some(PriceLevel {
-                price: price("101.00"),
+                price: price(10_100),
                 amount: Amount(5),
             }),
         }
@@ -85,21 +84,21 @@ fn bbo_and_depth_aggregate_levels_and_track_fills_and_cancels() {
         OrderBookSnapshot {
             bids: vec![
                 PriceLevel {
-                    price: price("100.00"),
+                    price: price(10_000),
                     amount: Amount(25),
                 },
                 PriceLevel {
-                    price: price("99.50"),
+                    price: price(9_950),
                     amount: Amount(7),
                 },
             ],
             asks: vec![
                 PriceLevel {
-                    price: price("101.00"),
+                    price: price(10_100),
                     amount: Amount(5),
                 },
                 PriceLevel {
-                    price: price("102.50"),
+                    price: price(10_250),
                     amount: Amount(10),
                 },
             ],
@@ -107,11 +106,11 @@ fn bbo_and_depth_aggregate_levels_and_track_fills_and_cancels() {
     );
 
     // Partial fill reduces best bid volume, then cancel shifts BBO to 99.50
-    let trade_ev = engine.process(limit(9, 9, OrderSide::Sell, 4, "100.00", TimeInForce::IOC));
+    let trade_ev = engine.process(limit(9, 9, OrderSide::Sell, 4, 10_000, TimeInForce::IOC));
     assert_eq!(
         engine.bbo().bid,
         Some(PriceLevel {
-            price: price("100.00"),
+            price: price(10_000),
             amount: Amount(21),
         })
     );
@@ -119,7 +118,7 @@ fn bbo_and_depth_aggregate_levels_and_track_fills_and_cancels() {
         EngineEvent::TradeExecuted(t) => {
             let pub_trade = PublicTrade::from_trade(t, OrderSide::Sell);
             assert_eq!(pub_trade.trade_id, t.trade_id);
-            assert_eq!(pub_trade.price, price("100.00"));
+            assert_eq!(pub_trade.price, price(10_000));
             assert_eq!(pub_trade.amount, Amount(4));
             assert_eq!(pub_trade.aggressor_side, OrderSide::Sell);
         }
@@ -131,16 +130,16 @@ fn bbo_and_depth_aggregate_levels_and_track_fills_and_cancels() {
     assert_eq!(
         engine.bbo().bid,
         Some(PriceLevel {
-            price: price("100.00"),
+            price: price(10_000),
             amount: Amount(15),
         })
     );
     engine.cancel_order(cid(2));
-    assert_eq!(engine.best_bid(), Some(price("99.50")));
+    assert_eq!(engine.best_bid(), Some(price(9_950)));
     assert_eq!(
         engine.bbo().bid,
         Some(PriceLevel {
-            price: price("99.50"),
+            price: price(9_950),
             amount: Amount(7),
         })
     );
@@ -149,10 +148,10 @@ fn bbo_and_depth_aggregate_levels_and_track_fills_and_cancels() {
 #[test]
 fn engine_trait_works_with_generic_and_dyn_dispatch() {
     fn place_and_read_bbo(engine: &mut dyn Engine) -> Bbo {
-        engine.process(limit(1, 1, OrderSide::Buy, 10, "100.00", TimeInForce::GTC));
-        engine.process(limit(2, 2, OrderSide::Sell, 5, "101.00", TimeInForce::GTC));
-        assert_eq!(engine.best_bid(), Some(price("100.00")));
-        assert_eq!(engine.best_ask(), Some(price("101.00")));
+        engine.process(limit(1, 1, OrderSide::Buy, 10, 10_000, TimeInForce::GTC));
+        engine.process(limit(2, 2, OrderSide::Sell, 5, 10_100, TimeInForce::GTC));
+        assert_eq!(engine.best_bid(), Some(price(10_000)));
+        assert_eq!(engine.best_ask(), Some(price(10_100)));
         assert_eq!(engine.depth(1).bids.len(), 1);
         engine.bbo()
     }
@@ -163,11 +162,11 @@ fn engine_trait_works_with_generic_and_dyn_dispatch() {
         bbo,
         Bbo {
             bid: Some(PriceLevel {
-                price: price("100.00"),
+                price: price(10_000),
                 amount: Amount(10),
             }),
             ask: Some(PriceLevel {
-                price: price("101.00"),
+                price: price(10_100),
                 amount: Amount(5),
             }),
         }

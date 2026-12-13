@@ -16,7 +16,7 @@
   - при ошибке валидации или `PostOnlyViolation` исходный ордер остаётся в стакане нетронутым.
 - **Отмена (`cancel_order`)** и защита от дубликата активного `ClientOrderId` (`RejectReason::DuplicateClientOrderId`).
 - **Self-Trade Prevention**: `SelfTradeAction::Skip` и `SelfTradeAction::Allow` *(варианты `CancelBoth`/`CancelMaker`/`CancelTaker` объявлены в типе и запланированы к реализации)*.
-- **Конфигурация инструмента**: настраиваемые `price_scale` (до `MAX_PRICE_SCALE = 18`, по умолчанию `8`) и шаг цены `tick_size`.
+- **Конфигурация инструмента**: настраиваемые шаги цены `tick_size` и объёма `lot_size`.
 - **Публичные маркет-данные**: `best_bid()`, `best_ask()`, `bbo()`, `depth(limit)` (`OrderBookSnapshot`), `PublicTrade`.
 - **Логирование и diff**: `Logger`, `LogDiff`, `TestReport`.
 
@@ -25,16 +25,16 @@
 ## Архитектура и распределение проверок
 
 ```text
-Внешний мир (Decimal, Uuid / ClientOrderId, tick_size)
+Внешний мир (Price(u128), Amount(u128), Uuid / ClientOrderId, tick_size, lot_size)
    │
    ▼
 Adapter: MatchEngine<C: Core = CoreEngine>
    │  • OrderIdMap (ClientOrderId <-> OrderId) и защита от активных дубликатов
-   │  • Конвертация Decimal -> CorePrice(u128), проверка price_scale и tick_size
+   │  • Проверка кратности шагам tick_size и lot_size
    │  • Маппинг CoreEvent -> EngineEvent
    ▼
 Core: CoreEngine (реализует Core)
-      • Целостность стакана: check_amount (> 0, <= u64::MAX), check_price (> 0)
+      • Целостность стакана: check_amount и check_price (1..=MAX_ORDER, половина разрядности u128 -> u64::MAX)
       • Политики книги: post_only (только GTC + без пересечения спреда), FOK-ликвидность, STP
       • Исполнение, BookSide (BTreeMap + LiquidityIndex + OrderIndex), amend, cancel
 ```
@@ -48,7 +48,6 @@ Core: CoreEngine (реализует Core)
 ```toml
 [dependencies]
 match-engine = { git = "https://github.com/CbIRNik/match-engine.git" }
-rust_decimal = "1.43.0"
 uuid = { version = "1.29.3", features = ["v4"] }
 ```
 
@@ -56,8 +55,7 @@ uuid = { version = "1.29.3", features = ["v4"] }
 
 ## Типы и единицы измерения
 
-- **`Price(Decimal)`**: цена инструмента. Должна быть `> 0`, с количеством знаков после запятой не больше `price_scale` и кратна `tick_size` (если он задан в `EngineConfig`).
-- **`Amount(u128)`**: объём ордера в целочисленных минимальных единицах (fixed-point, масштаб задаётся внешней системой/биржей). Допустимый диапазон на один ордер: `1..=u64::MAX` (`Amount::MAX_ORDER`); тип `u128` используется для суммирования ликвидности без переполнения.
+- **`Price(u128)`** и **`Amount(u128)`**: симметричные целочисленные типы (fixed-point, сгенерированы общим макросом; внешний масштаб задаётся биржей). Допустимый диапазон на один ордер задаётся константой `MAX_ORDER = u64::MAX` (половина разрядности `u128`), чтобы суммирование ликвидности и `price * amount` не переполнялись.
 - **`ClientOrderId` (`Uuid`)**: внешний идентификатор ордера. Активный ордер в книге уникален по `ClientOrderId` (после полного исполнения или отмены ID освобождается).
 
 ---
@@ -69,21 +67,20 @@ use match_engine::{
     AmendOrder, Amount, Engine, EngineConfig, IncomingOrder, MatchEngine, OrderSide, OrderType,
     Price, SelfTradeAction, TimeInForce,
 };
-use rust_decimal::Decimal;
 use uuid::Uuid;
 
 fn main() {
     let mut engine: MatchEngine = MatchEngine::new(EngineConfig {
         self_trade_action: SelfTradeAction::Skip,
-        price_scale: 2,
-        tick_size: Some(Price(Decimal::new(50, 2))), // шаг 0.50
+        tick_size: Some(Price(50)),  // шаг цены 50 тиков
+        lot_size: Some(Amount(1)),   // шаг объёма 1 лот
     });
 
     let ask_id = Uuid::new_v4();
     let maker_id = Uuid::new_v4();
     let taker_id = Uuid::new_v4();
 
-    // Выставляем лимитную заявку на продажу 10 единиц по 100.50
+    // Выставляем лимитную заявку на продажу 10 единиц по 10050
     let ev1 = engine.process(IncomingOrder {
         client_order_id: ask_id,
         user_id: maker_id,
@@ -91,7 +88,7 @@ fn main() {
         amount: Amount(10),
         order_type: OrderType::Limit {
             post_only: true,
-            price: Price(Decimal::new(10050, 2)),
+            price: Price(10050),
             tif: TimeInForce::GTC,
         },
     });
@@ -131,7 +128,7 @@ fn main() {
 
 | Метод | Назначение |
 | --- | --- |
-| `MatchEngine::try_new(config)` / `new(config)` | Создание движка с проверкой `price_scale` и `tick_size` |
+| `MatchEngine::try_new(config)` / `new(config)` | Создание движка с проверкой `tick_size` и `lot_size` |
 | `process(order: IncomingOrder) -> SmallVec<[EngineEvent; 16]>` | Обработка `Market` / `Limit` ордера |
 | `amend_order(amend: AmendOrder) -> SmallVec<[EngineEvent; 16]>` | Изменение объёма и/или цены активного ордера (`OrderAmended`, либо `OrderPlaced`/`TradeExecuted` при сбросе приоритета, либо `OrderRejected` без изменения стакана) |
 | `cancel_order(client_order_id) -> Option<EngineEvent>` | Отмена активного ордера (`None`, если не найден) |

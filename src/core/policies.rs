@@ -18,18 +18,22 @@ impl PolicyChecker {
         Self { config }
     }
 
-    pub fn check_amount(&self, amount: Amount) -> Result<(), RejectReason> {
-        if !amount.is_positive() || amount > Amount::MAX_ORDER {
-            return Err(RejectReason::InvalidAmount);
+    fn check_order_scalar<T: crate::core::types::FixedPoint>(
+        value: T,
+        reason: RejectReason,
+    ) -> Result<(), RejectReason> {
+        if !value.is_valid_order() {
+            return Err(reason);
         }
         Ok(())
     }
 
+    pub fn check_amount(&self, amount: Amount) -> Result<(), RejectReason> {
+        Self::check_order_scalar(amount, RejectReason::InvalidAmount)
+    }
+
     pub fn check_price(&self, price: Price) -> Result<(), RejectReason> {
-        if !price.is_positive() {
-            return Err(RejectReason::InvalidPrice);
-        }
-        Ok(())
+        Self::check_order_scalar(price, RejectReason::InvalidPrice)
     }
 
     pub fn check_post_only_tif(

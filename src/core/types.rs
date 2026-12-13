@@ -20,11 +20,18 @@ pub trait FixedPoint:
     + SubAssign
     + Sum
 {
+    type Raw: Copy + Eq + Ord;
+
     const ZERO: Self;
+    const ONE: Self;
     const MAX: Self;
+    const MAX_ORDER: Self;
 
     fn is_zero(self) -> bool;
     fn is_positive(self) -> bool;
+    fn is_valid_order(self) -> bool;
+    fn is_multiple_of(self, step: Self) -> bool;
+    fn into_raw(self) -> Self::Raw;
     fn checked_add(self, rhs: Self) -> Option<Self>;
     fn checked_sub(self, rhs: Self) -> Option<Self>;
     fn saturating_add(self, rhs: Self) -> Self;
@@ -38,10 +45,6 @@ pub struct Price(pub u128);
 pub struct Amount(pub u128);
 
 impl_fixed_point!(Price(u128), Amount(u128));
-
-impl Amount {
-    pub const MAX_ORDER: Self = Self(u64::MAX as u128);
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct CoreConfig {
@@ -69,12 +72,13 @@ pub enum TimeInForce {
     FOK, // Fill Or Kill
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SelfTradeAction {
     CancelBoth,
     CancelMaker,
     CancelTaker,
     Allow,
+    #[default]
     Skip,
 }
 
@@ -101,6 +105,7 @@ pub enum RejectReason {
     InvalidPrice,
     InvalidTickSize,
     InvalidAmount,
+    InvalidLotSize,
     SymbolNotFound,
     DuplicateClientOrderId,
 }
@@ -112,6 +117,7 @@ impl std::fmt::Display for RejectReason {
             RejectReason::InvalidPrice => write!(f, "InvalidPrice"),
             RejectReason::InvalidTickSize => write!(f, "InvalidTickSize"),
             RejectReason::InvalidAmount => write!(f, "InvalidAmount"),
+            RejectReason::InvalidLotSize => write!(f, "InvalidLotSize"),
             RejectReason::SymbolNotFound => write!(f, "SymbolNotFound"),
             RejectReason::DuplicateClientOrderId => write!(f, "DuplicateClientOrderId"),
         }

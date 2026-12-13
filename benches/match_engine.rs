@@ -5,7 +5,6 @@ use match_engine::{
     Amount, ClientOrderId, EngineConfig, EngineEvent, IncomingOrder, MatchEngine, OrderSide,
     OrderType, Price, SelfTradeAction, TimeInForce,
 };
-use rust_decimal::Decimal;
 use uuid::Uuid;
 
 const UNIT_AMOUNT: u128 = 1_000_000;
@@ -43,7 +42,7 @@ impl Rng {
 
 #[inline]
 fn price_cents(cents: i64) -> Price {
-    Price(Decimal::new(cents, 2))
+    Price::new(cents as u128)
 }
 
 #[inline]

@@ -27,7 +27,9 @@ macro_rules! impl_fixed_point {
         $(
             impl $name {
                 pub const ZERO: Self = Self(0);
+                pub const ONE: Self = Self(1);
                 pub const MAX: Self = Self(<$inner>::MAX);
+                pub const MAX_ORDER: Self = Self(<$inner>::MAX >> (<$inner>::BITS / 2));
 
                 pub const fn new(raw: $inner) -> Self {
                     Self(raw)
@@ -43,6 +45,14 @@ macro_rules! impl_fixed_point {
 
                 pub const fn is_positive(self) -> bool {
                     self.0 > 0
+                }
+
+                pub const fn is_valid_order(self) -> bool {
+                    self.0 > 0 && self.0 <= Self::MAX_ORDER.0
+                }
+
+                pub const fn is_multiple_of(self, step: Self) -> bool {
+                    step.0 > 0 && self.0.is_multiple_of(step.0)
                 }
 
                 pub fn checked_add(self, rhs: Self) -> ::core::option::Option<Self> {
@@ -63,8 +73,12 @@ macro_rules! impl_fixed_point {
             }
 
             impl $crate::core::types::FixedPoint for $name {
+                type Raw = $inner;
+
                 const ZERO: Self = Self::ZERO;
+                const ONE: Self = Self::ONE;
                 const MAX: Self = Self::MAX;
+                const MAX_ORDER: Self = Self::MAX_ORDER;
 
                 fn is_zero(self) -> bool {
                     Self::is_zero(self)
@@ -72,6 +86,18 @@ macro_rules! impl_fixed_point {
 
                 fn is_positive(self) -> bool {
                     Self::is_positive(self)
+                }
+
+                fn is_valid_order(self) -> bool {
+                    Self::is_valid_order(self)
+                }
+
+                fn is_multiple_of(self, step: Self) -> bool {
+                    Self::is_multiple_of(self, step)
+                }
+
+                fn into_raw(self) -> Self::Raw {
+                    self.0
                 }
 
                 fn checked_add(self, rhs: Self) -> ::core::option::Option<Self> {
@@ -88,6 +114,12 @@ macro_rules! impl_fixed_point {
 
                 fn saturating_sub(self, rhs: Self) -> Self {
                     Self::saturating_sub(self, rhs)
+                }
+            }
+
+            impl ::core::fmt::Display for $name {
+                fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                    ::core::fmt::Display::fmt(&self.0, f)
                 }
             }
 
