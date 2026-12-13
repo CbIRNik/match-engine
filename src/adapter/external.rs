@@ -5,8 +5,8 @@ use uuid::Uuid;
 use crate::core::{
     sequential::TradeId,
     types::{
-        Amount, CancelReason, CoreConfig, CoreOrder, OrderSide, Price as CorePrice, RejectReason,
-        SelfTradeAction, TimeInForce,
+        Amount, CancelReason, CoreAmend, CoreConfig, CoreOrder, CoreOrderType, OrderSide,
+        Price as CorePrice, RejectReason, SelfTradeAction, TimeInForce,
     },
 };
 
@@ -140,48 +140,70 @@ pub struct IncomingOrder {
     pub order_type: OrderType,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct AmendOrder {
+    pub client_order_id: ClientOrderId,
+    pub new_amount: Option<Amount>,
+    pub new_price: Option<Price>,
+    pub post_only: bool,
+}
+
+pub(crate) fn validate_core_price(
+    price: Price,
+    price_scale: u32,
+    core_tick_size: u128,
+) -> Result<CorePrice, RejectReason> {
+    let core_price = decimal_to_core_price(price, price_scale)?;
+    if !core_price.is_positive() {
+        return Err(RejectReason::InvalidPrice);
+    }
+    if core_price.raw() % core_tick_size != 0 {
+        return Err(RejectReason::InvalidTickSize);
+    }
+    Ok(core_price)
+}
+
 pub(crate) fn to_core_order(
     order: &IncomingOrder,
     price_scale: u32,
     core_tick_size: u128,
 ) -> Result<CoreOrder, RejectReason> {
-    if !order.amount.is_positive() || order.amount > Amount::MAX_ORDER {
-        return Err(RejectReason::InvalidAmount);
-    }
-
-    match order.order_type {
-        OrderType::Market => Ok(CoreOrder {
-            user_id: order.user_id,
-            side: order.side,
-            amount: order.amount,
-            price: CorePrice::ZERO,
-            post_only: false,
-            is_market: true,
-            tif: TimeInForce::GTC,
-        }),
+    let order_type = match order.order_type {
+        OrderType::Market => CoreOrderType::Market,
         OrderType::Limit {
             post_only,
             price,
             tif,
-        } => {
-            let core_price = decimal_to_core_price(price, price_scale)?;
-            if !core_price.is_positive() {
-                return Err(RejectReason::InvalidPrice);
-            }
-            if core_price.raw() % core_tick_size != 0 {
-                return Err(RejectReason::InvalidTickSize);
-            }
-            Ok(CoreOrder {
-                user_id: order.user_id,
-                side: order.side,
-                amount: order.amount,
-                price: core_price,
-                post_only,
-                is_market: false,
-                tif,
-            })
-        }
-    }
+        } => CoreOrderType::Limit {
+            price: validate_core_price(price, price_scale, core_tick_size)?,
+            tif,
+            post_only,
+        },
+    };
+
+    Ok(CoreOrder {
+        user_id: order.user_id,
+        side: order.side,
+        amount: order.amount,
+        order_type,
+    })
+}
+
+pub(crate) fn to_core_amend(
+    amend: &AmendOrder,
+    price_scale: u32,
+    core_tick_size: u128,
+) -> Result<CoreAmend, RejectReason> {
+    let new_price = amend
+        .new_price
+        .map(|price| validate_core_price(price, price_scale, core_tick_size))
+        .transpose()?;
+
+    Ok(CoreAmend {
+        new_amount: amend.new_amount,
+        new_price,
+        post_only: amend.post_only,
+    })
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -198,6 +220,12 @@ pub struct Trade {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum EngineEvent {
     OrderPlaced {
+        order_id: ClientOrderId,
+        amount: Amount,
+        price: Price,
+        side: OrderSide,
+    },
+    OrderAmended {
         order_id: ClientOrderId,
         amount: Amount,
         price: Price,

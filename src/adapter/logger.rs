@@ -170,6 +170,21 @@ impl Logger for EngineEvent {
                     short_cid(*order_id)
                 );
             }
+            EngineEvent::OrderAmended {
+                order_id,
+                amount,
+                price,
+                side,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "     ~ AMENDED {} {} @ {} (cid:{})",
+                    fmt_side(*side).trim(),
+                    fmt_amount(*amount),
+                    fmt_price(*price),
+                    short_cid(*order_id)
+                );
+            }
             EngineEvent::TradeExecuted(trade) => trade.log_to(out),
             EngineEvent::OrderCancelled {
                 remaining_amount,
@@ -527,6 +542,7 @@ impl<'a> TestReport<'a> {
                 match event {
                     EngineEvent::TradeExecuted(_) => trades_count += 1,
                     EngineEvent::OrderPlaced { .. } => placed_count += 1,
+                    EngineEvent::OrderAmended { .. } => {}
                     EngineEvent::OrderCancelled { .. } => cancelled_count += 1,
                     EngineEvent::OrderRejected { .. } => rejected_count += 1,
                 }
@@ -711,7 +727,7 @@ fn colorize_event_line(line: &str, colored: bool) -> String {
     }
     if trimmed.starts_with('*') {
         format!("{BRIGHT_GREEN}{trimmed}{RESET}")
-    } else if trimmed.starts_with('+') {
+    } else if trimmed.starts_with('+') || trimmed.starts_with('~') {
         format!("{CYAN}{trimmed}{RESET}")
     } else if trimmed.starts_with('x') {
         format!("{YELLOW}{trimmed}{RESET}")

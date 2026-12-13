@@ -2,13 +2,15 @@ use smallvec::SmallVec;
 
 use crate::core::{
     sequential::OrderId,
-    types::{Amount, BookOrder, CoreConfig, CoreEvent, CoreOrder, OrderSide, Price},
+    types::{Amount, BookOrder, CoreAmend, CoreConfig, CoreEvent, CoreOrder, OrderSide, Price},
 };
 
 pub trait Core {
     fn new(config: CoreConfig) -> Self;
     fn process(&mut self, order: CoreOrder) -> SmallVec<[CoreEvent; 16]>;
     fn cancel(&mut self, order_id: OrderId, side: OrderSide) -> Option<CoreEvent>;
+    fn amend(&mut self, order_id: OrderId, side: OrderSide, amend: CoreAmend)
+    -> SmallVec<[CoreEvent; 16]>;
 
     fn best_bid(&self) -> Option<Price>;
     fn best_ask(&self) -> Option<Price>;

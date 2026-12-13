@@ -18,9 +18,27 @@ impl PolicyChecker {
         Self { config }
     }
 
-    pub fn check_order_amount(&self, order: &ProcessOrder) -> Result<(), RejectReason> {
-        if !order.amount.is_positive() || order.amount > Amount::MAX_ORDER {
+    pub fn check_amount(&self, amount: Amount) -> Result<(), RejectReason> {
+        if !amount.is_positive() || amount > Amount::MAX_ORDER {
             return Err(RejectReason::InvalidAmount);
+        }
+        Ok(())
+    }
+
+    pub fn check_price(&self, price: Price) -> Result<(), RejectReason> {
+        if !price.is_positive() {
+            return Err(RejectReason::InvalidPrice);
+        }
+        Ok(())
+    }
+
+    pub fn check_post_only_tif(
+        &self,
+        post_only: bool,
+        tif: TimeInForce,
+    ) -> Result<(), RejectReason> {
+        if post_only && !matches!(tif, TimeInForce::GTC) {
+            return Err(RejectReason::PostOnlyViolation);
         }
         Ok(())
     }
@@ -61,37 +79,18 @@ impl PolicyChecker {
         Ok(())
     }
 
-    pub fn check_post_only_market(&self, order: &ProcessOrder) -> Result<(), RejectReason> {
-        if order.post_only {
-            return Err(RejectReason::PostOnlyViolation);
-        }
-        Ok(())
-    }
-
     pub fn check_post_only_limit<K: PriceKey>(
         &self,
-        order: &ProcessOrder,
+        side: OrderSide,
+        price: Price,
         book: &BookSide<K>,
     ) -> Result<(), RejectReason> {
-        if !order.post_only {
-            return Ok(());
-        }
-        if !matches!(order.tif, TimeInForce::GTC) {
-            return Err(RejectReason::PostOnlyViolation);
-        }
-        let crosses_book = match order.side {
-            OrderSide::Buy => book.best_price().is_some_and(|p| order.price >= p),
-            OrderSide::Sell => book.best_price().is_some_and(|p| order.price <= p),
+        let crosses_book = match side {
+            OrderSide::Buy => book.best_price().is_some_and(|p| price >= p),
+            OrderSide::Sell => book.best_price().is_some_and(|p| price <= p),
         };
         if crosses_book {
             return Err(RejectReason::PostOnlyViolation);
-        }
-        Ok(())
-    }
-
-    pub fn check_order_price(&self, order: &ProcessOrder) -> Result<(), RejectReason> {
-        if !order.price.is_positive() {
-            return Err(RejectReason::InvalidPrice);
         }
         Ok(())
     }

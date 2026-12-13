@@ -102,6 +102,7 @@ pub enum RejectReason {
     InvalidTickSize,
     InvalidAmount,
     SymbolNotFound,
+    DuplicateClientOrderId,
 }
 
 impl std::fmt::Display for RejectReason {
@@ -112,8 +113,19 @@ impl std::fmt::Display for RejectReason {
             RejectReason::InvalidTickSize => write!(f, "InvalidTickSize"),
             RejectReason::InvalidAmount => write!(f, "InvalidAmount"),
             RejectReason::SymbolNotFound => write!(f, "SymbolNotFound"),
+            RejectReason::DuplicateClientOrderId => write!(f, "DuplicateClientOrderId"),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum CoreOrderType {
+    Market,
+    Limit {
+        price: Price,
+        tif: TimeInForce,
+        post_only: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -121,10 +133,14 @@ pub struct CoreOrder {
     pub user_id: Uuid,
     pub side: OrderSide,
     pub amount: Amount,
-    pub price: Price,
+    pub order_type: CoreOrderType,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CoreAmend {
+    pub new_amount: Option<Amount>,
+    pub new_price: Option<Price>,
     pub post_only: bool,
-    pub is_market: bool,
-    pub tif: TimeInForce,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -134,24 +150,8 @@ pub struct ProcessOrder {
     pub side: OrderSide,
     pub amount: Amount,
     pub price: Price,
-    pub post_only: bool,
     pub is_market: bool,
     pub tif: TimeInForce,
-}
-
-impl ProcessOrder {
-    pub fn from_core(order: CoreOrder, order_id: OrderId) -> Self {
-        ProcessOrder {
-            order_id,
-            user_id: order.user_id,
-            side: order.side,
-            amount: order.amount,
-            price: order.price,
-            post_only: order.post_only,
-            is_market: order.is_market,
-            tif: order.tif,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -175,6 +175,12 @@ pub struct CoreTrade {
 #[derive(Debug, Clone, Copy)]
 pub enum CoreEvent {
     OrderPlaced {
+        order_id: OrderId,
+        amount: Amount,
+        price: Price,
+        side: OrderSide,
+    },
+    OrderAmended {
         order_id: OrderId,
         amount: Amount,
         price: Price,

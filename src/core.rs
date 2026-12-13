@@ -19,8 +19,8 @@ use crate::core::{
     sequential::{OrderId, Sequential, TradeId},
     storage::BookSide,
     types::{
-        Amount, BookOrder, CancelReason, CoreConfig, CoreEvent, CoreOrder, OrderSide, Price,
-        ProcessOrder, TimeInForce,
+        Amount, BookOrder, CancelReason, CoreAmend, CoreConfig, CoreEvent, CoreOrder,
+        CoreOrderType, OrderSide, Price, ProcessOrder, RejectReason, TimeInForce,
     },
 };
 
@@ -55,15 +55,46 @@ impl CoreEngine {
     }
 
     pub fn process(&mut self, order: CoreOrder) -> SmallVec<[CoreEvent; 16]> {
-        let process_order = &mut ProcessOrder::from_core(order, self.order_id.get());
-        if let Err(reason) = self.policy_checker.check_order_amount(process_order) {
+        if let Err(reason) = self.policy_checker.check_amount(order.amount) {
             return smallvec![CoreEvent::OrderRejected { reason }];
         }
 
-        if process_order.is_market {
-            self.handle_market(process_order)
-        } else {
-            self.handle_limit(process_order)
+        match order.order_type {
+            CoreOrderType::Market => self.execute_market(ProcessOrder {
+                order_id: self.order_id.get(),
+                user_id: order.user_id,
+                side: order.side,
+                amount: order.amount,
+                price: Price::ZERO,
+                is_market: true,
+                tif: TimeInForce::GTC,
+            }),
+            CoreOrderType::Limit {
+                price,
+                tif,
+                post_only,
+            } => {
+                if let Err(reason) = self.policy_checker.check_price(price) {
+                    return smallvec![CoreEvent::OrderRejected { reason }];
+                }
+                if let Err(reason) = self.policy_checker.check_post_only_tif(post_only, tif) {
+                    return smallvec![CoreEvent::OrderRejected { reason }];
+                }
+                if let Err(reason) = self.check_post_only_against_book(order.side, price, post_only)
+                {
+                    return smallvec![CoreEvent::OrderRejected { reason }];
+                }
+
+                self.execute_limit(ProcessOrder {
+                    order_id: self.order_id.get(),
+                    user_id: order.user_id,
+                    side: order.side,
+                    amount: order.amount,
+                    price,
+                    is_market: false,
+                    tif,
+                })
+            }
         }
     }
 
@@ -80,6 +111,94 @@ impl CoreEngine {
         })
     }
 
+    pub fn amend(
+        &mut self,
+        order_id: OrderId,
+        side: OrderSide,
+        amend: CoreAmend,
+    ) -> SmallVec<[CoreEvent; 16]> {
+        let Some(old) = (match side {
+            OrderSide::Buy => self.bids.get(order_id).copied(),
+            OrderSide::Sell => self.asks.get(order_id).copied(),
+        }) else {
+            return SmallVec::new();
+        };
+
+        let target_amount = match amend.new_amount {
+            Some(amount) => {
+                if let Err(reason) = self.policy_checker.check_amount(amount) {
+                    return smallvec![CoreEvent::OrderRejected { reason }];
+                }
+                amount
+            }
+            None => old.amount,
+        };
+
+        let target_price = match amend.new_price {
+            Some(price) => {
+                if let Err(reason) = self.policy_checker.check_price(price) {
+                    return smallvec![CoreEvent::OrderRejected { reason }];
+                }
+                price
+            }
+            None => old.price,
+        };
+
+        if target_price == old.price && target_amount <= old.amount {
+            if target_amount < old.amount {
+                match side {
+                    OrderSide::Buy => self.bids.amend_amount(order_id, target_amount),
+                    OrderSide::Sell => self.asks.amend_amount(order_id, target_amount),
+                };
+            }
+            return smallvec![CoreEvent::OrderAmended {
+                order_id,
+                amount: target_amount,
+                price: old.price,
+                side,
+            }];
+        }
+
+        if let Err(reason) = self.check_post_only_against_book(side, target_price, amend.post_only)
+        {
+            return smallvec![CoreEvent::OrderRejected { reason }];
+        }
+
+        match side {
+            OrderSide::Buy => self.bids.remove(order_id),
+            OrderSide::Sell => self.asks.remove(order_id),
+        };
+
+        self.execute_limit(ProcessOrder {
+            order_id: self.order_id.get(),
+            user_id: old.user_id,
+            side,
+            amount: target_amount,
+            price: target_price,
+            is_market: false,
+            tif: TimeInForce::GTC,
+        })
+    }
+
+    fn check_post_only_against_book(
+        &self,
+        side: OrderSide,
+        price: Price,
+        post_only: bool,
+    ) -> Result<(), RejectReason> {
+        if !post_only {
+            return Ok(());
+        }
+        match side {
+            OrderSide::Buy => self
+                .policy_checker
+                .check_post_only_limit(side, price, &self.asks),
+            OrderSide::Sell => self
+                .policy_checker
+                .check_post_only_limit(side, price, &self.bids),
+        }
+    }
+
     pub fn bids(&self) -> &BookSide<Reverse<Price>> {
         &self.bids
     }
@@ -88,18 +207,14 @@ impl CoreEngine {
         &self.asks
     }
 
-    fn handle_market(&mut self, order: &mut ProcessOrder) -> SmallVec<[CoreEvent; 16]> {
-        if let Err(reason) = self.policy_checker.check_post_only_market(order) {
-            return smallvec![CoreEvent::OrderRejected { reason }];
-        }
-
+    fn execute_market(&mut self, mut order: ProcessOrder) -> SmallVec<[CoreEvent; 16]> {
         let mut events = match order.side {
             OrderSide::Buy => self
                 .matcher
-                .hard_match(order, &mut self.asks, &mut self.trade_id),
+                .hard_match(&mut order, &mut self.asks, &mut self.trade_id),
             OrderSide::Sell => self
                 .matcher
-                .hard_match(order, &mut self.bids, &mut self.trade_id),
+                .hard_match(&mut order, &mut self.bids, &mut self.trade_id),
         };
 
         if order.amount.is_positive() {
@@ -112,22 +227,10 @@ impl CoreEngine {
         events
     }
 
-    fn handle_limit(&mut self, order: &mut ProcessOrder) -> SmallVec<[CoreEvent; 16]> {
-        if let Err(reason) = self.policy_checker.check_order_price(order) {
-            return smallvec![CoreEvent::OrderRejected { reason }];
-        }
-
-        let post_only_check = match order.side {
-            OrderSide::Buy => self.policy_checker.check_post_only_limit(order, &self.asks),
-            OrderSide::Sell => self.policy_checker.check_post_only_limit(order, &self.bids),
-        };
-        if let Err(reason) = post_only_check {
-            return smallvec![CoreEvent::OrderRejected { reason }];
-        }
-
+    fn execute_limit(&mut self, mut order: ProcessOrder) -> SmallVec<[CoreEvent; 16]> {
         let liquidity_check = match order.side {
-            OrderSide::Buy => self.policy_checker.check_liquidity(order, &self.asks),
-            OrderSide::Sell => self.policy_checker.check_liquidity(order, &self.bids),
+            OrderSide::Buy => self.policy_checker.check_liquidity(&order, &self.asks),
+            OrderSide::Sell => self.policy_checker.check_liquidity(&order, &self.bids),
         };
         if let Err(reason) = liquidity_check {
             return smallvec![CoreEvent::OrderCancelled {
@@ -140,10 +243,10 @@ impl CoreEngine {
         let mut events = match order.side {
             OrderSide::Buy => self
                 .matcher
-                .hard_match(order, &mut self.asks, &mut self.trade_id),
+                .hard_match(&mut order, &mut self.asks, &mut self.trade_id),
             OrderSide::Sell => self
                 .matcher
-                .hard_match(order, &mut self.bids, &mut self.trade_id),
+                .hard_match(&mut order, &mut self.bids, &mut self.trade_id),
         };
 
         if order.amount.is_positive() {
@@ -192,6 +295,15 @@ impl Core for CoreEngine {
 
     fn cancel(&mut self, order_id: OrderId, side: OrderSide) -> Option<CoreEvent> {
         CoreEngine::cancel(self, order_id, side)
+    }
+
+    fn amend(
+        &mut self,
+        order_id: OrderId,
+        side: OrderSide,
+        amend: CoreAmend,
+    ) -> SmallVec<[CoreEvent; 16]> {
+        CoreEngine::amend(self, order_id, side, amend)
     }
 
     fn best_bid(&self) -> Option<Price> {

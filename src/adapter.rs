@@ -10,9 +10,9 @@ use crate::{
     adapter::{
         contract::Engine,
         external::{
-            ClientOrderId, EngineConfig, EngineConfigError, EngineEvent, IncomingOrder,
+            AmendOrder, ClientOrderId, EngineConfig, EngineConfigError, EngineEvent, IncomingOrder,
             MAX_PRICE_SCALE, Price, Trade, core_price_to_decimal, decimal_to_core_price,
-            to_core_order,
+            to_core_amend, to_core_order,
         },
         id_map::OrderIdMap,
         public_data::{Bbo, OrderBookSnapshot, PriceLevel},
@@ -20,7 +20,7 @@ use crate::{
     core::{
         CoreEngine,
         contract::Core,
-        types::{Amount, CoreConfig, CoreEvent, Price as CorePrice},
+        types::{Amount, CoreConfig, CoreEvent, Price as CorePrice, RejectReason},
     },
 };
 
@@ -69,20 +69,55 @@ impl<C: Core> MatchEngine<C> {
 
     pub fn process(&mut self, order: IncomingOrder) -> SmallVec<[EngineEvent; 16]> {
         let client_order_id = order.client_order_id;
+        if self.id_map.contains_client(client_order_id) {
+            return Self::reject_event(client_order_id, RejectReason::DuplicateClientOrderId);
+        }
         let core_order = match to_core_order(&order, self.config.price_scale, self.core_tick_size) {
             Ok(core_order) => core_order,
-            Err(reason) => {
-                let mut events = SmallVec::new();
-                events.push(EngineEvent::OrderRejected {
-                    order_id: client_order_id,
-                    reason,
-                });
-                return events;
-            }
+            Err(reason) => return Self::reject_event(client_order_id, reason),
         };
         let core_events = self.core.process(core_order);
-        let price_scale = self.config.price_scale;
+        self.map_core_events(client_order_id, core_events)
+    }
 
+    pub fn amend_order(&mut self, amend: AmendOrder) -> SmallVec<[EngineEvent; 16]> {
+        let client_order_id = amend.client_order_id;
+        let Some((old_order_id, side)) = self.id_map.get_by_client(client_order_id) else {
+            return SmallVec::new();
+        };
+
+        let core_amend = match to_core_amend(&amend, self.config.price_scale, self.core_tick_size) {
+            Ok(core_amend) => core_amend,
+            Err(reason) => return Self::reject_event(client_order_id, reason),
+        };
+
+        let core_events = self.core.amend(old_order_id, side, core_amend);
+        let replaced = !matches!(
+            core_events.as_slice(),
+            [CoreEvent::OrderRejected { .. }] | [CoreEvent::OrderAmended { .. }]
+        );
+        if replaced {
+            self.id_map.remove(old_order_id);
+        }
+
+        self.map_core_events(client_order_id, core_events)
+    }
+
+    fn reject_event(
+        order_id: ClientOrderId,
+        reason: RejectReason,
+    ) -> SmallVec<[EngineEvent; 16]> {
+        let mut events = SmallVec::new();
+        events.push(EngineEvent::OrderRejected { order_id, reason });
+        events
+    }
+
+    fn map_core_events(
+        &mut self,
+        client_order_id: ClientOrderId,
+        core_events: SmallVec<[CoreEvent; 16]>,
+    ) -> SmallVec<[EngineEvent; 16]> {
+        let price_scale = self.config.price_scale;
         let mut events = SmallVec::with_capacity(core_events.len());
         for event in core_events {
             match event {
@@ -94,6 +129,19 @@ impl<C: Core> MatchEngine<C> {
                 } => {
                     self.id_map.insert(order_id, client_order_id, side);
                     events.push(EngineEvent::OrderPlaced {
+                        order_id: client_order_id,
+                        amount,
+                        price: core_price_to_decimal(price, price_scale),
+                        side,
+                    });
+                }
+                CoreEvent::OrderAmended {
+                    order_id: _,
+                    amount,
+                    price,
+                    side,
+                } => {
+                    events.push(EngineEvent::OrderAmended {
                         order_id: client_order_id,
                         amount,
                         price: core_price_to_decimal(price, price_scale),
@@ -224,6 +272,10 @@ impl<C: Core> Engine for MatchEngine<C> {
 
     fn cancel_order(&mut self, client_order_id: ClientOrderId) -> Option<EngineEvent> {
         MatchEngine::cancel_order(self, client_order_id)
+    }
+
+    fn amend_order(&mut self, amend: AmendOrder) -> SmallVec<[EngineEvent; 16]> {
+        MatchEngine::amend_order(self, amend)
     }
 
     fn best_bid(&self) -> Option<Price> {

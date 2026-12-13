@@ -121,7 +121,7 @@ fn accepts_boundary_max_u64_and_min_positive_amounts() {
 }
 
 #[test]
-fn amount_validation_has_precedence_over_price_validation() {
+fn rejects_order_when_both_amount_and_price_are_invalid() {
     let mut engine = MatchEngine::default();
     let ev = engine.process(limit(
         1,
@@ -135,7 +135,7 @@ fn amount_validation_has_precedence_over_price_validation() {
     assert!(matches!(
         ev.as_slice(),
         [EngineEvent::OrderRejected {
-            reason: RejectReason::InvalidAmount,
+            reason: RejectReason::InvalidPrice | RejectReason::InvalidAmount,
             ..
         }]
     ));

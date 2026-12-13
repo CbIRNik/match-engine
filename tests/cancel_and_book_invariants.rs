@@ -1,8 +1,9 @@
 use std::cmp::{Ordering, min};
 
 use match_engine::{
-    Amount, CancelReason, ClientOrderId, EngineConfig, EngineEvent, IncomingOrder, MatchEngine,
-    OrderSide, OrderType, Price, RejectReason, SelfTradeAction, TimeInForce,
+    AmendOrder, Amount, CancelReason, ClientOrderId, Engine, EngineConfig, EngineEvent,
+    IncomingOrder, MatchEngine, OrderSide, OrderType, Price, RejectReason, SelfTradeAction,
+    TimeInForce,
 };
 use rust_decimal::Decimal;
 use uuid::Uuid;
@@ -230,7 +231,6 @@ fn cancel_updates_fok_liquidity_accurately() {
     assert!(matches!(hit.as_slice(), [EngineEvent::TradeExecuted(_)]));
 }
 
-#[ignore = "not implemented: duplicate ClientOrderId for active order should not overwrite mapping"]
 #[test]
 fn duplicate_client_order_id_does_not_orphan_existing_order() {
     let mut engine = MatchEngine::default();
@@ -265,8 +265,28 @@ fn duplicate_client_order_id_does_not_orphan_existing_order() {
     ));
     let second_ev = engine.process(second);
     assert!(
-        matches!(second_ev.as_slice(), [EngineEvent::OrderRejected { .. }]),
+        matches!(
+            second_ev.as_slice(),
+            [EngineEvent::OrderRejected {
+                order_id,
+                reason: RejectReason::DuplicateClientOrderId,
+            }] if *order_id == dup_cid
+        ),
         "duplicate active ClientOrderId should be rejected, got {second_ev:?}"
+    );
+
+    // Original resting order must remain intact and cancellable by its ClientOrderId.
+    let cancel_ev = engine.cancel_order(dup_cid);
+    assert!(
+        matches!(
+            cancel_ev,
+            Some(EngineEvent::OrderCancelled {
+                order_id,
+                remaining_amount,
+                reason: CancelReason::UserRequest,
+            }) if order_id == dup_cid && remaining_amount == Amount(10)
+        ),
+        "original order should still be cancellable, got {cancel_ev:?}"
     );
 }
 
@@ -510,6 +530,12 @@ fn events_signature(events: &[EngineEvent]) -> Vec<String> {
                 price,
                 side,
             } => format!("PLACED:{order_id}:{}:{}:{side:?}", amount.raw(), price.0.normalize()),
+            EngineEvent::OrderAmended {
+                order_id,
+                amount,
+                price,
+                side,
+            } => format!("AMENDED:{order_id}:{}:{}:{side:?}", amount.raw(), price.0.normalize()),
             EngineEvent::TradeExecuted(t) => format!(
                 "TRADE:{}:{}:{}:{}:{}:{}:{}",
                 t.trade_id.seq,
@@ -623,4 +649,237 @@ fn differential_test_matches_reference_book_across_2500_random_ops() {
         );
     }
     assert!(reference.orders.is_empty());
+}
+
+#[test]
+fn amend_reduce_amount_preserves_fifo_and_updates_depth() {
+    let mut engine = MatchEngine::default();
+
+    for id in 1..=3 {
+        engine.process(limit(
+            id,
+            id,
+            OrderSide::Sell,
+            10,
+            "100.00",
+            TimeInForce::GTC,
+            false,
+        ));
+    }
+
+    // Reducing size at the same price (even with explicit same price) preserves FIFO position.
+    let amend_ev = engine.amend_order(AmendOrder {
+        client_order_id: cid(1),
+        new_amount: Some(Amount(4)),
+        new_price: Some(price("100.00")),
+        post_only: false,
+    });
+    assert!(matches!(
+        amend_ev.as_slice(),
+        [EngineEvent::OrderAmended {
+            order_id,
+            amount,
+            price: p,
+            side: OrderSide::Sell,
+        }] if *order_id == cid(1) && *amount == Amount(4) && *p == price("100.00")
+    ));
+
+    let snap = engine.depth(5);
+    assert_eq!(snap.asks.len(), 1);
+    assert_eq!(snap.asks[0].amount, Amount(24));
+
+    // Buy 6: cid(1) must fill first (4), then cid(2) (2).
+    let trades = engine.process(limit(
+        10,
+        99,
+        OrderSide::Buy,
+        6,
+        "100.00",
+        TimeInForce::IOC,
+        false,
+    ));
+    assert_eq!(trades.len(), 2);
+    assert!(matches!(
+        &trades[0],
+        EngineEvent::TradeExecuted(t) if t.maker_order_id == cid(1) && t.amount == Amount(4)
+    ));
+    assert!(matches!(
+        &trades[1],
+        EngineEvent::TradeExecuted(t) if t.maker_order_id == cid(2) && t.amount == Amount(2)
+    ));
+    // Filled cid(1) must no longer exist.
+    assert!(engine.cancel_order(cid(1)).is_none());
+}
+
+#[test]
+fn amend_increase_or_reprice_resets_fifo_and_can_cross_spread() {
+    let mut engine = MatchEngine::default();
+
+    engine.process(limit(
+        1,
+        1,
+        OrderSide::Sell,
+        5,
+        "100.00",
+        TimeInForce::GTC,
+        false,
+    ));
+    engine.process(limit(
+        2,
+        2,
+        OrderSide::Sell,
+        5,
+        "100.00",
+        TimeInForce::GTC,
+        false,
+    ));
+
+    // Increasing size puts cid(1) behind cid(2).
+    let inc_ev = engine.amend_order(AmendOrder {
+        client_order_id: cid(1),
+        new_amount: Some(Amount(8)),
+        new_price: None,
+        post_only: false,
+    });
+    assert!(matches!(
+        inc_ev.as_slice(),
+        [EngineEvent::OrderPlaced {
+            order_id,
+            amount,
+            ..
+        }] if *order_id == cid(1) && *amount == Amount(8)
+    ));
+
+    let first_fill = engine.process(limit(
+        10,
+        99,
+        OrderSide::Buy,
+        5,
+        "100.00",
+        TimeInForce::IOC,
+        false,
+    ));
+    assert!(matches!(
+        first_fill.as_slice(),
+        [EngineEvent::TradeExecuted(t)] if t.maker_order_id == cid(2) && t.amount == Amount(5)
+    ));
+
+    // Reprice resting bid to cross best ask (remaining cid(1) @ 100.00).
+    engine.process(limit(
+        3,
+        3,
+        OrderSide::Buy,
+        8,
+        "99.00",
+        TimeInForce::GTC,
+        false,
+    ));
+    let cross_ev = engine.amend_order(AmendOrder {
+        client_order_id: cid(3),
+        new_amount: None,
+        new_price: Some(price("100.00")),
+        post_only: false,
+    });
+    assert!(matches!(
+        cross_ev.as_slice(),
+        [EngineEvent::TradeExecuted(t)]
+            if t.maker_order_id == cid(1) && t.taker_order_id == cid(3) && t.amount == Amount(8)
+    ));
+    assert!(engine.cancel_order(cid(3)).is_none());
+    assert!(engine.cancel_order(cid(1)).is_none());
+}
+
+#[test]
+fn amend_invalid_or_post_only_violation_preserves_original_order() {
+    let mut engine: MatchEngine = MatchEngine::new(EngineConfig {
+        price_scale: 2,
+        tick_size: Some(price("0.50")),
+        ..EngineConfig::default()
+    });
+
+    engine.process(limit(
+        1,
+        1,
+        OrderSide::Sell,
+        10,
+        "101.00",
+        TimeInForce::GTC,
+        false,
+    ));
+    engine.process(limit(
+        2,
+        2,
+        OrderSide::Buy,
+        10,
+        "100.00",
+        TimeInForce::GTC,
+        false,
+    ));
+
+    // Missing order returns empty events.
+    assert!(
+        Engine::amend_order(
+            &mut engine,
+            AmendOrder {
+                client_order_id: cid(999),
+                new_amount: Some(Amount(5)),
+                new_price: None,
+                post_only: false,
+            }
+        )
+        .is_empty()
+    );
+
+    let bad_amt = engine.amend_order(AmendOrder {
+        client_order_id: cid(2),
+        new_amount: Some(Amount(0)),
+        new_price: None,
+        post_only: false,
+    });
+    assert!(matches!(
+        bad_amt.as_slice(),
+        [EngineEvent::OrderRejected {
+            reason: RejectReason::InvalidAmount,
+            ..
+        }]
+    ));
+
+    let bad_tick = engine.amend_order(AmendOrder {
+        client_order_id: cid(2),
+        new_amount: None,
+        new_price: Some(price("100.25")),
+        post_only: false,
+    });
+    assert!(matches!(
+        bad_tick.as_slice(),
+        [EngineEvent::OrderRejected {
+            reason: RejectReason::InvalidTickSize,
+            ..
+        }]
+    ));
+
+    let bad_post_only = engine.amend_order(AmendOrder {
+        client_order_id: cid(2),
+        new_amount: None,
+        new_price: Some(price("101.00")),
+        post_only: true,
+    });
+    assert!(matches!(
+        bad_post_only.as_slice(),
+        [EngineEvent::OrderRejected {
+            reason: RejectReason::PostOnlyViolation,
+            ..
+        }]
+    ));
+
+    // Original order remains completely intact.
+    let cancel = engine.cancel_order(cid(2));
+    assert!(matches!(
+        cancel,
+        Some(EngineEvent::OrderCancelled {
+            order_id,
+            remaining_amount,
+            ..
+        }) if order_id == cid(2) && remaining_amount == Amount(10)
+    ));
 }

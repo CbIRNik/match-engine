@@ -34,6 +34,33 @@ impl<K: PriceKey> BookSide<K> {
         self.orders.insert(key, order);
     }
 
+    pub fn get(&self, order_id: OrderId) -> Option<&BookOrder> {
+        let price = *self.index.get(order_id)?;
+        let key = (K::from_price(price), order_id);
+        self.orders.get(&key)
+    }
+
+    pub fn amend_amount(&mut self, order_id: OrderId, new_amount: Amount) -> Option<BookOrder> {
+        let price = *self.index.get(order_id)?;
+        let key = (K::from_price(price), order_id);
+        let BTreeEntry::Occupied(mut entry) = self.orders.entry(key) else {
+            return None;
+        };
+        let old = *entry.get();
+        if new_amount >= old.amount || !new_amount.is_positive() {
+            return None;
+        }
+        let delta = old.amount - new_amount;
+        self.liquidity_index
+            .remove_liquidity(K::from_price(old.price), old.user_id, delta);
+        let updated = BookOrder {
+            amount: new_amount,
+            ..old
+        };
+        *entry.get_mut() = updated;
+        Some(updated)
+    }
+
     pub fn remove(&mut self, order_id: OrderId) -> Option<BookOrder> {
         let price = *self.index.get(order_id)?;
         let key = (K::from_price(price), order_id);

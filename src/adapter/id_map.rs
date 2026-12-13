@@ -28,6 +28,10 @@ impl OrderIdMap {
         self.by_order.get(&order_id).copied()
     }
 
+    pub fn contains_client(&self, client_order_id: ClientOrderId) -> bool {
+        self.by_client.contains_key(&client_order_id)
+    }
+
     pub fn get_by_client(&self, client_order_id: ClientOrderId) -> Option<(OrderId, OrderSide)> {
         self.by_client.get(&client_order_id).copied()
     }
