@@ -117,13 +117,14 @@ impl<K: PriceKey> BookSide<K> {
         Some(snapshot)
     }
 
-    pub fn get_non_self_liquidity(&self, price: Price, user_id: Uuid) -> Amount {
+    pub fn get_non_self_liquidity(&self, price: Price, amount: Amount, user_id: Uuid) -> Amount {
         self.liquidity_index
-            .get_non_self_liquidity(K::from_price(price), user_id)
+            .get_non_self_liquidity(K::from_price(price), amount, user_id)
     }
 
-    pub fn get_all_liquidity(&self, price: Price) -> Amount {
-        self.liquidity_index.get_all_liquidity(K::from_price(price))
+    pub fn get_all_liquidity(&self, price: Price, amount: Amount) -> Amount {
+        self.liquidity_index
+            .get_all_liquidity(K::from_price(price), amount)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &BookOrder> {
@@ -195,15 +196,25 @@ impl<K: PriceKey> LiquidityIndex<K> {
         }
     }
 
-    pub fn get_all_liquidity(&self, price: K) -> Amount {
-        self.levels.range(..=price).map(|(_, l)| l.total).sum()
+    pub fn get_all_liquidity(&self, price: K, amount: Amount) -> Amount {
+        let mut total_amount = Amount::ZERO;
+        for (_, level) in self.levels.range(..=price) {
+            total_amount += level.total;
+            if total_amount >= amount {
+                break;
+            }
+        }
+        total_amount
     }
 
-    pub fn get_non_self_liquidity(&self, price: K, user_id: Uuid) -> Amount {
+    pub fn get_non_self_liquidity(&self, price: K, amount: Amount, user_id: Uuid) -> Amount {
         let mut total_amount = Amount::ZERO;
         for (_, level) in self.levels.range(..=price) {
             let user_amount = level.by_user.get(&user_id).copied().unwrap_or(Amount::ZERO);
             total_amount += level.total - user_amount;
+            if total_amount >= amount {
+                break;
+            }
         }
         total_amount
     }

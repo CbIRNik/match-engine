@@ -60,15 +60,18 @@ impl CoreEngine {
         }
 
         match order.order_type {
-            CoreOrderType::Market => self.execute_market(ProcessOrder {
-                order_id: self.order_id.get(),
-                user_id: order.user_id,
-                side: order.side,
-                amount: order.amount,
-                price: Price::ZERO,
-                is_market: true,
-                tif: TimeInForce::GTC,
-            }),
+            CoreOrderType::Market => {
+                let order_id = self.order_id.next();
+                self.execute_market(ProcessOrder {
+                    order_id,
+                    user_id: order.user_id,
+                    side: order.side,
+                    amount: order.amount,
+                    price: Price::ZERO,
+                    is_market: true,
+                    tif: TimeInForce::GTC,
+                })
+            }
             CoreOrderType::Limit {
                 price,
                 tif,
@@ -84,9 +87,9 @@ impl CoreEngine {
                 {
                     return smallvec![CoreEvent::OrderRejected { reason }];
                 }
-
+                let order_id = self.order_id.next();
                 self.execute_limit(ProcessOrder {
-                    order_id: self.order_id.get(),
+                    order_id,
                     user_id: order.user_id,
                     side: order.side,
                     amount: order.amount,
@@ -169,8 +172,9 @@ impl CoreEngine {
             OrderSide::Sell => self.asks.remove(order_id),
         };
 
+        let new_order_id = self.order_id.next();
         self.execute_limit(ProcessOrder {
-            order_id: self.order_id.get(),
+            order_id: new_order_id,
             user_id: old.user_id,
             side,
             amount: target_amount,
@@ -209,12 +213,14 @@ impl CoreEngine {
 
     fn execute_market(&mut self, mut order: ProcessOrder) -> SmallVec<[CoreEvent; 16]> {
         let mut events = match order.side {
-            OrderSide::Buy => self
-                .matcher
-                .hard_match(&mut order, &mut self.asks, &mut self.trade_id),
-            OrderSide::Sell => self
-                .matcher
-                .hard_match(&mut order, &mut self.bids, &mut self.trade_id),
+            OrderSide::Buy => {
+                self.matcher
+                    .hard_match(&mut order, &mut self.asks, &mut self.trade_id)
+            }
+            OrderSide::Sell => {
+                self.matcher
+                    .hard_match(&mut order, &mut self.bids, &mut self.trade_id)
+            }
         };
 
         if order.amount.is_positive() {
@@ -241,21 +247,22 @@ impl CoreEngine {
         }
 
         let mut events = match order.side {
-            OrderSide::Buy => self
-                .matcher
-                .hard_match(&mut order, &mut self.asks, &mut self.trade_id),
-            OrderSide::Sell => self
-                .matcher
-                .hard_match(&mut order, &mut self.bids, &mut self.trade_id),
+            OrderSide::Buy => {
+                self.matcher
+                    .hard_match(&mut order, &mut self.asks, &mut self.trade_id)
+            }
+            OrderSide::Sell => {
+                self.matcher
+                    .hard_match(&mut order, &mut self.bids, &mut self.trade_id)
+            }
         };
 
         if order.amount.is_positive() {
             match order.tif {
                 TimeInForce::GTC => {
-                    let order_id = self.order_id.next();
                     let book_order = BookOrder {
                         user_id: order.user_id,
-                        order_id,
+                        order_id: order.order_id,
                         price: order.price,
                         amount: order.amount,
                     };
@@ -264,7 +271,7 @@ impl CoreEngine {
                         OrderSide::Sell => self.asks.insert(book_order),
                     };
                     events.push(CoreEvent::OrderPlaced {
-                        order_id,
+                        order_id: order.order_id,
                         amount: order.amount,
                         price: order.price,
                         side: order.side,

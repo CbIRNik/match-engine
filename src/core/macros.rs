@@ -2,10 +2,6 @@ macro_rules! impl_sequential {
     ($($name:ident),* $(,)?) => {
         $(
             impl $crate::core::sequential::Sequential for $name {
-                fn get(&self) -> Self {
-                    *self
-                }
-
                 fn next(&mut self) -> Self {
                     let current = *self;
                     match current.seq.checked_add(1) {

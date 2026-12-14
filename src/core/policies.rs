@@ -73,8 +73,8 @@ impl PolicyChecker {
         }
 
         let book_liquidity = match self.config.self_trade_action {
-            SelfTradeAction::Allow => book.get_all_liquidity(order.price),
-            _ => book.get_non_self_liquidity(order.price, order.user_id),
+            SelfTradeAction::Allow => book.get_all_liquidity(order.price, order.amount),
+            _ => book.get_non_self_liquidity(order.price, order.amount, order.user_id),
         };
 
         if order.amount > book_liquidity {

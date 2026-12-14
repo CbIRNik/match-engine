@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 
 pub trait Sequential {
-    fn get(&self) -> Self;
     fn next(&mut self) -> Self;
 }
 

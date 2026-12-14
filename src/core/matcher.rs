@@ -6,9 +6,7 @@ use crate::core::{
     policies::PolicyChecker,
     sequential::{Sequential, TradeId},
     storage::BookSide,
-    types::{
-        BookOrder, CoreEvent, CoreTrade, OrderSide, PriceKey, ProcessOrder, SelfTradeAction,
-    },
+    types::{BookOrder, CoreEvent, CoreTrade, OrderSide, PriceKey, ProcessOrder, SelfTradeAction},
 };
 
 pub struct Matcher {
