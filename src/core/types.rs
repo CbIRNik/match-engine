@@ -11,14 +11,7 @@ use crate::core::sequential::{OrderId, TradeId};
 
 /// Common fixed-point arithmetic and validation contract for core scalar types.
 pub trait FixedPoint:
-    Copy
-    + Eq
-    + Ord
-    + Add<Output = Self>
-    + Sub<Output = Self>
-    + AddAssign
-    + SubAssign
-    + Sum
+    Copy + Eq + Ord + Add<Output = Self> + Sub<Output = Self> + AddAssign + SubAssign + Sum
 {
     type Raw: Copy + Eq + Ord;
 
@@ -54,7 +47,7 @@ pub struct CoreConfig {
 impl Default for CoreConfig {
     fn default() -> Self {
         Self {
-            self_trade_action: SelfTradeAction::Skip,
+            self_trade_action: SelfTradeAction::Allow,
         }
     }
 }
@@ -77,15 +70,16 @@ pub enum SelfTradeAction {
     CancelBoth,
     CancelMaker,
     CancelTaker,
-    Allow,
+    DecrementAndCancel,
     #[default]
-    Skip,
+    Allow,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CancelReason {
     UserRequest,
     IocExpired,
+    SelfTrade,
     FokLiquidityShortage,
 }
 
@@ -94,6 +88,7 @@ impl std::fmt::Display for CancelReason {
         match self {
             CancelReason::UserRequest => write!(f, "UserRequest"),
             CancelReason::IocExpired => write!(f, "IocExpired"),
+            CancelReason::SelfTrade => write!(f, "SelfTrade"),
             CancelReason::FokLiquidityShortage => write!(f, "FokLiquidityShortage"),
         }
     }

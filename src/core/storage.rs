@@ -81,6 +81,10 @@ impl<K: PriceKey> BookSide<K> {
             .map(|(price_key, _)| price_key.as_price())
     }
 
+    pub fn peek_best(&self) -> Option<&BookOrder> {
+        self.orders.first_key_value().map(|(_, order)| order)
+    }
+
     pub fn peek_best_entry<F>(&self, filter: F) -> Option<((K, OrderId), &BookOrder)>
     where
         F: Fn(&BookOrder) -> bool,
@@ -91,10 +95,8 @@ impl<K: PriceKey> BookSide<K> {
             .map(|(key, order)| (*key, order))
     }
 
-    pub fn consume_at(&mut self, key: (K, OrderId), fill_amount: Amount) -> Option<BookOrder> {
-        let BTreeEntry::Occupied(mut entry) = self.orders.entry(key) else {
-            return None;
-        };
+    pub fn consume_best(&mut self, fill_amount: Amount) -> Option<BookOrder> {
+        let mut entry = self.orders.first_entry()?;
         let snapshot = *entry.get();
         let consumed = min(fill_amount, snapshot.amount);
 
@@ -105,16 +107,24 @@ impl<K: PriceKey> BookSide<K> {
         );
 
         if snapshot.amount > consumed {
-            *entry.get_mut() = BookOrder {
-                amount: snapshot.amount - consumed,
-                ..snapshot
-            };
+            entry.get_mut().amount = snapshot.amount - consumed;
         } else {
             entry.remove();
             self.index.remove(snapshot.order_id);
         }
 
         Some(snapshot)
+    }
+
+    pub fn pop_best(&mut self) -> Option<BookOrder> {
+        let (_, order) = self.orders.pop_first()?;
+        self.index.remove(order.order_id);
+        self.liquidity_index.remove_liquidity(
+            K::from_price(order.price),
+            order.user_id,
+            order.amount,
+        );
+        Some(order)
     }
 
     pub fn get_non_self_liquidity(&self, price: Price, amount: Amount, user_id: Uuid) -> Amount {

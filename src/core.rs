@@ -83,9 +83,10 @@ impl CoreEngine {
                 if let Err(reason) = self.policy_checker.check_post_only_tif(post_only, tif) {
                     return smallvec![CoreEvent::OrderRejected { reason }];
                 }
-                if let Err(reason) = self.check_post_only_against_book(order.side, price, post_only)
-                {
-                    return smallvec![CoreEvent::OrderRejected { reason }];
+                if post_only && self.check_against_book(order.side, price) {
+                    return smallvec![CoreEvent::OrderRejected {
+                        reason: RejectReason::PostOnlyViolation
+                    }];
                 }
                 let order_id = self.order_id.next();
                 self.execute_limit(ProcessOrder {
@@ -162,9 +163,10 @@ impl CoreEngine {
             }];
         }
 
-        if let Err(reason) = self.check_post_only_against_book(side, target_price, amend.post_only)
-        {
-            return smallvec![CoreEvent::OrderRejected { reason }];
+        if amend.post_only && self.check_against_book(side, target_price) {
+            return smallvec![CoreEvent::OrderRejected {
+                reason: RejectReason::PostOnlyViolation
+            }];
         }
 
         match side {
@@ -184,22 +186,14 @@ impl CoreEngine {
         })
     }
 
-    fn check_post_only_against_book(
-        &self,
-        side: OrderSide,
-        price: Price,
-        post_only: bool,
-    ) -> Result<(), RejectReason> {
-        if !post_only {
-            return Ok(());
-        }
+    fn check_against_book(&self, side: OrderSide, price: Price) -> bool {
         match side {
             OrderSide::Buy => self
                 .policy_checker
-                .check_post_only_limit(side, price, &self.asks),
+                .check_book_cross(side, price, &self.asks),
             OrderSide::Sell => self
                 .policy_checker
-                .check_post_only_limit(side, price, &self.bids),
+                .check_book_cross(side, price, &self.bids),
         }
     }
 
@@ -260,22 +254,30 @@ impl CoreEngine {
         if order.amount.is_positive() {
             match order.tif {
                 TimeInForce::GTC => {
-                    let book_order = BookOrder {
-                        user_id: order.user_id,
-                        order_id: order.order_id,
-                        price: order.price,
-                        amount: order.amount,
-                    };
-                    match order.side {
-                        OrderSide::Buy => self.bids.insert(book_order),
-                        OrderSide::Sell => self.asks.insert(book_order),
-                    };
-                    events.push(CoreEvent::OrderPlaced {
-                        order_id: order.order_id,
-                        amount: order.amount,
-                        price: order.price,
-                        side: order.side,
-                    });
+                    if self.check_against_book(order.side, order.price) {
+                        events.push(CoreEvent::OrderCancelled {
+                            order_id: order.order_id,
+                            remaining_amount: order.amount,
+                            reason: CancelReason::SelfTrade,
+                        });
+                    } else {
+                        let book_order = BookOrder {
+                            user_id: order.user_id,
+                            order_id: order.order_id,
+                            price: order.price,
+                            amount: order.amount,
+                        };
+                        match order.side {
+                            OrderSide::Buy => self.bids.insert(book_order),
+                            OrderSide::Sell => self.asks.insert(book_order),
+                        };
+                        events.push(CoreEvent::OrderPlaced {
+                            order_id: order.order_id,
+                            amount: order.amount,
+                            price: order.price,
+                            side: order.side,
+                        });
+                    }
                 }
                 TimeInForce::IOC => {
                     events.push(CoreEvent::OrderCancelled {

@@ -83,20 +83,16 @@ impl PolicyChecker {
         Ok(())
     }
 
-    pub fn check_post_only_limit<K: PriceKey>(
+    pub fn check_book_cross<K: PriceKey>(
         &self,
         side: OrderSide,
         price: Price,
         book: &BookSide<K>,
-    ) -> Result<(), RejectReason> {
-        let crosses_book = match side {
+    ) -> bool {
+        match side {
             OrderSide::Buy => book.best_price().is_some_and(|p| price >= p),
             OrderSide::Sell => book.best_price().is_some_and(|p| price <= p),
-        };
-        if crosses_book {
-            return Err(RejectReason::PostOnlyViolation);
         }
-        Ok(())
     }
 
     pub fn check_self_trade(&self, agressor_user_id: Uuid, order_user_id: Uuid) -> SelfTradeAction {

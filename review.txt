@@ -1,0 +1,3533 @@
+=== Cargo.toml ===
+[package]
+name = "match-engine"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+rustc-hash = "2.1.4"
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+smallvec = "1.16.6"
+
+[dev-dependencies]
+serial_test = "4.0.1"
+criterion = { version = "0.8.2", features = ["html_reports"] }
+
+[[bench]]
+name = "match_engine"
+harness = false
+=== README.md ===
+# `match-engine`
+
+Высокопроизводительный детерминированный движок сведения ордеров (matching engine) на Rust с разделением внешнего **Адаптера** (`MatchEngine`) и сменного **Ядра** (`CoreEngine` / `impl Core`).
+
+---
+
+## Возможности
+
+- **Price-Time Priority (FIFO)**: строгий порядок исполнения по лучшей цене и времени поступления ордера.
+- **Типы ордеров и TIF**:
+  - `OrderType::Market`
+  - `OrderType::Limit { post_only, price, tif }` с `TimeInForce::{GTC, IOC, FOK}`
+- **Модификация ордера (`amend_order`)**:
+  - уменьшение объёма по той же цене выполняется **на месте с сохранением FIFO-приоритета**;
+  - увеличение объёма или изменение цены перевыставляет ордер (сброс приоритета, возможное пересечение спреда и матчинг);
+  - при ошибке валидации или `PostOnlyViolation` исходный ордер остаётся в стакане нетронутым.
+- **Отмена (`cancel_order`)** и защита от дубликата активного `ClientOrderId` (`RejectReason::DuplicateClientOrderId`).
+- **Self-Trade Prevention**: `SelfTradeAction::Skip` и `SelfTradeAction::Allow` *(варианты `CancelBoth`/`CancelMaker`/`CancelTaker` объявлены в типе и запланированы к реализации)*.
+- **Конфигурация инструмента**: настраиваемые шаги цены `tick_size` и объёма `lot_size`.
+- **Публичные маркет-данные**: `best_bid()`, `best_ask()`, `bbo()`, `depth(limit)` (`OrderBookSnapshot`), `PublicTrade`.
+- **Логирование и diff**: `Logger`, `LogDiff`, `TestReport`.
+
+---
+
+## Архитектура и распределение проверок
+
+```text
+Внешний мир (Price(u128), Amount(u128), Uuid / ClientOrderId, tick_size, lot_size)
+   │
+   ▼
+Adapter: MatchEngine<C: Core = CoreEngine>
+   │  • OrderIdMap (ClientOrderId <-> OrderId) и защита от активных дубликатов
+   │  • Проверка кратности шагам tick_size и lot_size
+   │  • Маппинг CoreEvent -> EngineEvent
+   ▼
+Core: CoreEngine (реализует Core)
+      • Целостность стакана: check_amount и check_price (1..=MAX_ORDER, половина разрядности u128 -> u64::MAX)
+      • Политики книги: post_only (только GTC + без пересечения спреда), FOK-ликвидность, STP
+      • Исполнение, BookSide (BTreeMap + LiquidityIndex + OrderIndex), amend, cancel
+```
+
+Адаптер отвечает за формат и внешний маппинг, а ядро — за все инварианты стакана и правила матчинга. При подмене реализации ядра через `MatchEngine::<MyCore>::new(...)` внешний контракт адаптера сохраняется.
+
+---
+
+## Подключение по Git (`Cargo.toml`)
+
+```toml
+[dependencies]
+match-engine = { git = "https://github.com/CbIRNik/match-engine.git" }
+uuid = { version = "1.29.3", features = ["v4"] }
+```
+
+---
+
+## Типы и единицы измерения
+
+- **`Price(u128)`** и **`Amount(u128)`**: симметричные целочисленные типы (fixed-point, сгенерированы общим макросом; внешний масштаб задаётся биржей). Допустимый диапазон на один ордер задаётся константой `MAX_ORDER = u64::MAX` (половина разрядности `u128`), чтобы суммирование ликвидности и `price * amount` не переполнялись.
+- **`ClientOrderId` (`Uuid`)**: внешний идентификатор ордера. Активный ордер в книге уникален по `ClientOrderId` (после полного исполнения или отмены ID освобождается).
+
+---
+
+## Быстрый пример
+
+```rust
+use match_engine::{
+    AmendOrder, Amount, Engine, EngineConfig, IncomingOrder, MatchEngine, OrderSide, OrderType,
+    Price, SelfTradeAction, TimeInForce,
+};
+use uuid::Uuid;
+
+fn main() {
+    let mut engine: MatchEngine = MatchEngine::new(EngineConfig {
+        self_trade_action: SelfTradeAction::Skip,
+        tick_size: Some(Price(50)),  // шаг цены 50 тиков
+        lot_size: Some(Amount(1)),   // шаг объёма 1 лот
+    });
+
+    let ask_id = Uuid::new_v4();
+    let maker_id = Uuid::new_v4();
+    let taker_id = Uuid::new_v4();
+
+    // Выставляем лимитную заявку на продажу 10 единиц по 10050
+    let ev1 = engine.process(IncomingOrder {
+        client_order_id: ask_id,
+        user_id: maker_id,
+        side: OrderSide::Sell,
+        amount: Amount(10),
+        order_type: OrderType::Limit {
+            post_only: true,
+            price: Price(10050),
+            tif: TimeInForce::GTC,
+        },
+    });
+    println!("placed: {ev1:?}");
+
+    // Уменьшаем объём до 6 с сохранением места в FIFO-очереди
+    let ev2 = engine.amend_order(AmendOrder {
+        client_order_id: ask_id,
+        new_amount: Some(Amount(6)),
+        new_price: None,
+        post_only: true,
+    });
+    println!("amended: {ev2:?}");
+
+    // Читаем BBO и глубину стакана
+    println!("bbo={:?}, depth={:?}", engine.bbo(), engine.depth(5));
+
+    // Исполняем рыночной покупкой
+    let ev3 = engine.process(IncomingOrder {
+        client_order_id: Uuid::new_v4(),
+        user_id: taker_id,
+        side: OrderSide::Buy,
+        amount: Amount(4),
+        order_type: OrderType::Market,
+    });
+    println!("matched: {ev3:?}");
+
+    // Отменяем остаток
+    let ev4 = engine.cancel_order(ask_id);
+    println!("cancelled: {ev4:?}");
+}
+```
+
+---
+
+## Публичный API `Engine` / `MatchEngine`
+
+| Метод | Назначение |
+| --- | --- |
+| `MatchEngine::try_new(config)` / `new(config)` | Создание движка с проверкой `tick_size` и `lot_size` |
+| `process(order: IncomingOrder) -> SmallVec<[EngineEvent; 16]>` | Обработка `Market` / `Limit` ордера |
+| `amend_order(amend: AmendOrder) -> SmallVec<[EngineEvent; 16]>` | Изменение объёма и/или цены активного ордера (`OrderAmended`, либо `OrderPlaced`/`TradeExecuted` при сбросе приоритета, либо `OrderRejected` без изменения стакана) |
+| `cancel_order(client_order_id) -> Option<EngineEvent>` | Отмена активного ордера (`None`, если не найден) |
+| `best_bid()` / `best_ask()` / `bbo()` | Лучшие цены и объёмы бида/аска |
+| `depth(limit)` | Агрегированный L2-снимок `OrderBookSnapshot { bids, asks }` |
+
+---
+
+## Тесты и бенчмарки
+
+```bash
+cargo test
+cargo bench --bench match_engine
+```
+
+=== src/adapter.rs ===
+pub mod contract;
+pub mod external;
+pub mod id_map;
+pub mod logger;
+pub mod public_data;
+
+use smallvec::SmallVec;
+
+use crate::{
+    adapter::{
+        contract::Engine,
+        external::{
+            AmendOrder, ClientOrderId, EngineConfig, EngineConfigError, EngineEvent, IncomingOrder,
+            Trade, to_core_amend, to_core_order,
+        },
+        id_map::OrderIdMap,
+        public_data::{Bbo, OrderBookSnapshot, PriceLevel},
+    },
+    core::{
+        CoreEngine,
+        contract::Core,
+        types::{Amount, CoreConfig, CoreEvent, FixedPoint, Price, RejectReason},
+    },
+};
+
+pub struct MatchEngine<C: Core = CoreEngine> {
+    pub config: EngineConfig,
+    tick_size: Option<Price>,
+    lot_size: Option<Amount>,
+    core: C,
+    id_map: OrderIdMap,
+}
+
+impl Default for MatchEngine {
+    fn default() -> Self {
+        Self::new(EngineConfig::default())
+    }
+}
+
+fn normalize_step<T: FixedPoint>(step: Option<T>, err: EngineConfigError) -> Result<Option<T>, EngineConfigError> {
+    match step {
+        None => Ok(None),
+        Some(value) if !value.is_valid_order() => Err(err),
+        Some(value) if value == T::ONE => Ok(None),
+        Some(value) => Ok(Some(value)),
+    }
+}
+
+impl<C: Core> MatchEngine<C> {
+    pub fn new(config: EngineConfig) -> Self {
+        Self::try_new(config).expect("invalid EngineConfig")
+    }
+
+    pub fn try_new(config: EngineConfig) -> Result<Self, EngineConfigError> {
+        let tick_size = normalize_step(config.tick_size, EngineConfigError::InvalidTickSize)?;
+        let lot_size = normalize_step(config.lot_size, EngineConfigError::InvalidLotSize)?;
+
+        Ok(Self {
+            config,
+            tick_size,
+            lot_size,
+            core: C::new(CoreConfig::from(&config)),
+            id_map: OrderIdMap::new(),
+        })
+    }
+
+    pub fn process(&mut self, order: IncomingOrder) -> SmallVec<[EngineEvent; 16]> {
+        let client_order_id = order.client_order_id;
+        if self.id_map.contains_client(client_order_id) {
+            return Self::reject_event(client_order_id, RejectReason::DuplicateClientOrderId);
+        }
+        let core_order = match to_core_order(&order, self.tick_size, self.lot_size) {
+            Ok(core_order) => core_order,
+            Err(reason) => return Self::reject_event(client_order_id, reason),
+        };
+        let core_events = self.core.process(core_order);
+        self.map_core_events(client_order_id, core_events)
+    }
+
+    pub fn amend_order(&mut self, amend: AmendOrder) -> SmallVec<[EngineEvent; 16]> {
+        let client_order_id = amend.client_order_id;
+        let Some((old_order_id, side)) = self.id_map.get_by_client(client_order_id) else {
+            return SmallVec::new();
+        };
+
+        let core_amend = match to_core_amend(&amend, self.tick_size, self.lot_size) {
+            Ok(core_amend) => core_amend,
+            Err(reason) => return Self::reject_event(client_order_id, reason),
+        };
+
+        let core_events = self.core.amend(old_order_id, side, core_amend);
+        let replaced = !matches!(
+            core_events.as_slice(),
+            [CoreEvent::OrderRejected { .. }] | [CoreEvent::OrderAmended { .. }]
+        );
+        if replaced {
+            self.id_map.remove(old_order_id);
+        }
+
+        self.map_core_events(client_order_id, core_events)
+    }
+
+    fn reject_event(
+        order_id: ClientOrderId,
+        reason: RejectReason,
+    ) -> SmallVec<[EngineEvent; 16]> {
+        let mut events = SmallVec::new();
+        events.push(EngineEvent::OrderRejected { order_id, reason });
+        events
+    }
+
+    fn map_core_events(
+        &mut self,
+        client_order_id: ClientOrderId,
+        core_events: SmallVec<[CoreEvent; 16]>,
+    ) -> SmallVec<[EngineEvent; 16]> {
+        let mut events = SmallVec::with_capacity(core_events.len());
+        for event in core_events {
+            match event {
+                CoreEvent::OrderPlaced {
+                    order_id,
+                    amount,
+                    price,
+                    side,
+                } => {
+                    self.id_map.insert(order_id, client_order_id, side);
+                    events.push(EngineEvent::OrderPlaced {
+                        order_id: client_order_id,
+                        amount,
+                        price,
+                        side,
+                    });
+                }
+                CoreEvent::OrderAmended {
+                    order_id: _,
+                    amount,
+                    price,
+                    side,
+                } => {
+                    events.push(EngineEvent::OrderAmended {
+                        order_id: client_order_id,
+                        amount,
+                        price,
+                        side,
+                    });
+                }
+                CoreEvent::TradeExecuted(trade) => {
+                    let maker_order_id = self
+                        .id_map
+                        .get(trade.maker_order_id)
+                        .expect("resting maker order_id must exist in OrderIdMap");
+                    events.push(EngineEvent::TradeExecuted(Trade {
+                        amount: trade.amount,
+                        buyer_id: trade.buyer_id,
+                        price: trade.price,
+                        seller_id: trade.seller_id,
+                        trade_id: trade.trade_id,
+                        maker_order_id,
+                        taker_order_id: client_order_id,
+                    }));
+                }
+                CoreEvent::MakerFilled { order_id } => {
+                    self.id_map.remove(order_id);
+                }
+                CoreEvent::OrderCancelled {
+                    remaining_amount,
+                    reason,
+                    ..
+                } => {
+                    events.push(EngineEvent::OrderCancelled {
+                        order_id: client_order_id,
+                        remaining_amount,
+                        reason,
+                    });
+                }
+                CoreEvent::OrderRejected { reason } => {
+                    events.push(EngineEvent::OrderRejected {
+                        order_id: client_order_id,
+                        reason,
+                    });
+                }
+            }
+        }
+        events
+    }
+
+    pub fn cancel_order(&mut self, client_order_id: ClientOrderId) -> Option<EngineEvent> {
+        let (order_id, side) = self.id_map.get_by_client(client_order_id)?;
+        let CoreEvent::OrderCancelled {
+            order_id,
+            remaining_amount,
+            reason,
+        } = self.core.cancel(order_id, side)?
+        else {
+            return None;
+        };
+
+        self.id_map.remove(order_id);
+        Some(EngineEvent::OrderCancelled {
+            order_id: client_order_id,
+            remaining_amount,
+            reason,
+        })
+    }
+
+    pub fn best_bid(&self) -> Option<Price> {
+        self.core.best_bid()
+    }
+
+    pub fn best_ask(&self) -> Option<Price> {
+        self.core.best_ask()
+    }
+
+    pub fn bbo(&self) -> Bbo {
+        Bbo {
+            bid: self.core.best_bid_level().map(Self::to_price_level),
+            ask: self.core.best_ask_level().map(Self::to_price_level),
+        }
+    }
+
+    pub fn depth(&self, limit: usize) -> OrderBookSnapshot {
+        OrderBookSnapshot {
+            bids: self
+                .core
+                .bid_levels()
+                .take(limit)
+                .map(Self::to_price_level)
+                .collect(),
+            asks: self
+                .core
+                .ask_levels()
+                .take(limit)
+                .map(Self::to_price_level)
+                .collect(),
+        }
+    }
+
+    fn to_price_level((price, amount): (Price, Amount)) -> PriceLevel {
+        PriceLevel { price, amount }
+    }
+
+    pub(crate) fn core(&self) -> &C {
+        &self.core
+    }
+
+    pub(crate) fn id_map(&self) -> &OrderIdMap {
+        &self.id_map
+    }
+}
+
+impl<C: Core> Engine for MatchEngine<C> {
+    fn process(&mut self, order: IncomingOrder) -> SmallVec<[EngineEvent; 16]> {
+        MatchEngine::process(self, order)
+    }
+
+    fn cancel_order(&mut self, client_order_id: ClientOrderId) -> Option<EngineEvent> {
+        MatchEngine::cancel_order(self, client_order_id)
+    }
+
+    fn amend_order(&mut self, amend: AmendOrder) -> SmallVec<[EngineEvent; 16]> {
+        MatchEngine::amend_order(self, amend)
+    }
+
+    fn best_bid(&self) -> Option<Price> {
+        MatchEngine::best_bid(self)
+    }
+
+    fn best_ask(&self) -> Option<Price> {
+        MatchEngine::best_ask(self)
+    }
+
+    fn bbo(&self) -> Bbo {
+        MatchEngine::bbo(self)
+    }
+
+    fn depth(&self, limit: usize) -> OrderBookSnapshot {
+        MatchEngine::depth(self, limit)
+    }
+}
+
+=== src/core.rs ===
+#[macro_use]
+mod macros;
+
+pub mod contract;
+pub mod matcher;
+pub mod policies;
+pub mod sequential;
+pub mod storage;
+pub mod types;
+
+use std::cmp::Reverse;
+
+use smallvec::{SmallVec, smallvec};
+
+use crate::core::{
+    contract::Core,
+    matcher::Matcher,
+    policies::PolicyChecker,
+    sequential::{OrderId, Sequential, TradeId},
+    storage::BookSide,
+    types::{
+        Amount, BookOrder, CancelReason, CoreAmend, CoreConfig, CoreEvent, CoreOrder,
+        CoreOrderType, OrderSide, Price, ProcessOrder, RejectReason, TimeInForce,
+    },
+};
+
+pub struct CoreEngine {
+    pub config: CoreConfig,
+    asks: BookSide<Price>,
+    bids: BookSide<Reverse<Price>>,
+    trade_id: TradeId,
+    order_id: OrderId,
+    matcher: Matcher,
+    policy_checker: PolicyChecker,
+}
+
+impl Default for CoreEngine {
+    fn default() -> Self {
+        Self::new(CoreConfig::default())
+    }
+}
+
+impl CoreEngine {
+    pub fn new(config: CoreConfig) -> Self {
+        let policy_checker = PolicyChecker::new(config);
+        Self {
+            config,
+            asks: BookSide::new(),
+            bids: BookSide::new(),
+            trade_id: TradeId::default(),
+            order_id: OrderId::default(),
+            matcher: Matcher::new(policy_checker),
+            policy_checker,
+        }
+    }
+
+    pub fn process(&mut self, order: CoreOrder) -> SmallVec<[CoreEvent; 16]> {
+        if let Err(reason) = self.policy_checker.check_amount(order.amount) {
+            return smallvec![CoreEvent::OrderRejected { reason }];
+        }
+
+        match order.order_type {
+            CoreOrderType::Market => {
+                let order_id = self.order_id.next();
+                self.execute_market(ProcessOrder {
+                    order_id,
+                    user_id: order.user_id,
+                    side: order.side,
+                    amount: order.amount,
+                    price: Price::ZERO,
+                    is_market: true,
+                    tif: TimeInForce::GTC,
+                })
+            }
+            CoreOrderType::Limit {
+                price,
+                tif,
+                post_only,
+            } => {
+                if let Err(reason) = self.policy_checker.check_price(price) {
+                    return smallvec![CoreEvent::OrderRejected { reason }];
+                }
+                if let Err(reason) = self.policy_checker.check_post_only_tif(post_only, tif) {
+                    return smallvec![CoreEvent::OrderRejected { reason }];
+                }
+                if post_only && self.check_against_book(order.side, price) {
+                    return smallvec![CoreEvent::OrderRejected {
+                        reason: RejectReason::PostOnlyViolation
+                    }];
+                }
+                let order_id = self.order_id.next();
+                self.execute_limit(ProcessOrder {
+                    order_id,
+                    user_id: order.user_id,
+                    side: order.side,
+                    amount: order.amount,
+                    price,
+                    is_market: false,
+                    tif,
+                })
+            }
+        }
+    }
+
+    pub fn cancel(&mut self, order_id: OrderId, side: OrderSide) -> Option<CoreEvent> {
+        let removed = match side {
+            OrderSide::Buy => self.bids.remove(order_id),
+            OrderSide::Sell => self.asks.remove(order_id),
+        }?;
+
+        Some(CoreEvent::OrderCancelled {
+            order_id: removed.order_id,
+            remaining_amount: removed.amount,
+            reason: CancelReason::UserRequest,
+        })
+    }
+
+    pub fn amend(
+        &mut self,
+        order_id: OrderId,
+        side: OrderSide,
+        amend: CoreAmend,
+    ) -> SmallVec<[CoreEvent; 16]> {
+        let Some(old) = (match side {
+            OrderSide::Buy => self.bids.get(order_id).copied(),
+            OrderSide::Sell => self.asks.get(order_id).copied(),
+        }) else {
+            return SmallVec::new();
+        };
+
+        let target_amount = match amend.new_amount {
+            Some(amount) => {
+                if let Err(reason) = self.policy_checker.check_amount(amount) {
+                    return smallvec![CoreEvent::OrderRejected { reason }];
+                }
+                amount
+            }
+            None => old.amount,
+        };
+
+        let target_price = match amend.new_price {
+            Some(price) => {
+                if let Err(reason) = self.policy_checker.check_price(price) {
+                    return smallvec![CoreEvent::OrderRejected { reason }];
+                }
+                price
+            }
+            None => old.price,
+        };
+
+        if target_price == old.price && target_amount <= old.amount {
+            if target_amount < old.amount {
+                match side {
+                    OrderSide::Buy => self.bids.amend_amount(order_id, target_amount),
+                    OrderSide::Sell => self.asks.amend_amount(order_id, target_amount),
+                };
+            }
+            return smallvec![CoreEvent::OrderAmended {
+                order_id,
+                amount: target_amount,
+                price: old.price,
+                side,
+            }];
+        }
+
+        if amend.post_only && self.check_against_book(side, target_price) {
+            return smallvec![CoreEvent::OrderRejected {
+                reason: RejectReason::PostOnlyViolation
+            }];
+        }
+
+        match side {
+            OrderSide::Buy => self.bids.remove(order_id),
+            OrderSide::Sell => self.asks.remove(order_id),
+        };
+
+        let new_order_id = self.order_id.next();
+        self.execute_limit(ProcessOrder {
+            order_id: new_order_id,
+            user_id: old.user_id,
+            side,
+            amount: target_amount,
+            price: target_price,
+            is_market: false,
+            tif: TimeInForce::GTC,
+        })
+    }
+
+    fn check_against_book(&self, side: OrderSide, price: Price) -> bool {
+        match side {
+            OrderSide::Buy => self
+                .policy_checker
+                .check_book_cross(side, price, &self.asks),
+            OrderSide::Sell => self
+                .policy_checker
+                .check_book_cross(side, price, &self.bids),
+        }
+    }
+
+    pub fn bids(&self) -> &BookSide<Reverse<Price>> {
+        &self.bids
+    }
+
+    pub fn asks(&self) -> &BookSide<Price> {
+        &self.asks
+    }
+
+    fn execute_market(&mut self, mut order: ProcessOrder) -> SmallVec<[CoreEvent; 16]> {
+        let mut events = match order.side {
+            OrderSide::Buy => {
+                self.matcher
+                    .hard_match(&mut order, &mut self.asks, &mut self.trade_id)
+            }
+            OrderSide::Sell => {
+                self.matcher
+                    .hard_match(&mut order, &mut self.bids, &mut self.trade_id)
+            }
+        };
+
+        if order.amount.is_positive() {
+            events.push(CoreEvent::OrderCancelled {
+                order_id: order.order_id,
+                remaining_amount: order.amount,
+                reason: CancelReason::IocExpired,
+            });
+        }
+        events
+    }
+
+    fn execute_limit(&mut self, mut order: ProcessOrder) -> SmallVec<[CoreEvent; 16]> {
+        let liquidity_check = match order.side {
+            OrderSide::Buy => self.policy_checker.check_liquidity(&order, &self.asks),
+            OrderSide::Sell => self.policy_checker.check_liquidity(&order, &self.bids),
+        };
+        if let Err(reason) = liquidity_check {
+            return smallvec![CoreEvent::OrderCancelled {
+                order_id: order.order_id,
+                remaining_amount: order.amount,
+                reason,
+            }];
+        }
+
+        let mut events = match order.side {
+            OrderSide::Buy => {
+                self.matcher
+                    .hard_match(&mut order, &mut self.asks, &mut self.trade_id)
+            }
+            OrderSide::Sell => {
+                self.matcher
+                    .hard_match(&mut order, &mut self.bids, &mut self.trade_id)
+            }
+        };
+
+        if order.amount.is_positive() {
+            match order.tif {
+                TimeInForce::GTC => {
+                    if self.check_against_book(order.side, order.price) {
+                        events.push(CoreEvent::OrderCancelled {
+                            order_id: order.order_id,
+                            remaining_amount: order.amount,
+                            reason: CancelReason::SelfTrade,
+                        });
+                    } else {
+                        let book_order = BookOrder {
+                            user_id: order.user_id,
+                            order_id: order.order_id,
+                            price: order.price,
+                            amount: order.amount,
+                        };
+                        match order.side {
+                            OrderSide::Buy => self.bids.insert(book_order),
+                            OrderSide::Sell => self.asks.insert(book_order),
+                        };
+                        events.push(CoreEvent::OrderPlaced {
+                            order_id: order.order_id,
+                            amount: order.amount,
+                            price: order.price,
+                            side: order.side,
+                        });
+                    }
+                }
+                TimeInForce::IOC => {
+                    events.push(CoreEvent::OrderCancelled {
+                        order_id: order.order_id,
+                        remaining_amount: order.amount,
+                        reason: CancelReason::IocExpired,
+                    });
+                }
+                TimeInForce::FOK => (),
+            }
+        }
+        events
+    }
+}
+
+impl Core for CoreEngine {
+    fn new(config: CoreConfig) -> Self {
+        CoreEngine::new(config)
+    }
+
+    fn process(&mut self, order: CoreOrder) -> SmallVec<[CoreEvent; 16]> {
+        CoreEngine::process(self, order)
+    }
+
+    fn cancel(&mut self, order_id: OrderId, side: OrderSide) -> Option<CoreEvent> {
+        CoreEngine::cancel(self, order_id, side)
+    }
+
+    fn amend(
+        &mut self,
+        order_id: OrderId,
+        side: OrderSide,
+        amend: CoreAmend,
+    ) -> SmallVec<[CoreEvent; 16]> {
+        CoreEngine::amend(self, order_id, side, amend)
+    }
+
+    fn best_bid(&self) -> Option<Price> {
+        self.bids.best_price()
+    }
+
+    fn best_ask(&self) -> Option<Price> {
+        self.asks.best_price()
+    }
+
+    fn best_bid_level(&self) -> Option<(Price, Amount)> {
+        self.bids.best_level()
+    }
+
+    fn best_ask_level(&self) -> Option<(Price, Amount)> {
+        self.asks.best_level()
+    }
+
+    fn bid_levels(&self) -> impl Iterator<Item = (Price, Amount)> + '_ {
+        self.bids.levels()
+    }
+
+    fn ask_levels(&self) -> impl Iterator<Item = (Price, Amount)> + '_ {
+        self.asks.levels()
+    }
+
+    fn bid_orders(&self) -> impl Iterator<Item = &BookOrder> + '_ {
+        self.bids.iter()
+    }
+
+    fn ask_orders(&self) -> impl Iterator<Item = &BookOrder> + '_ {
+        self.asks.iter()
+    }
+}
+
+=== src/lib.rs ===
+pub mod adapter;
+mod core;
+
+pub use crate::adapter::{
+    MatchEngine,
+    contract::Engine,
+    external::{
+        AmendOrder, ClientOrderId, EngineConfig, EngineConfigError, EngineEvent, IncomingOrder,
+        OrderType, Trade,
+    },
+    logger::{Log, LogDiff, Logger, TestReport},
+    public_data::{Bbo, OrderBookSnapshot, PriceLevel, PublicTrade},
+};
+pub use crate::core::{
+    sequential::TradeId,
+    types::{
+        Amount, CancelReason, FixedPoint, OrderSide, Price, RejectReason, SelfTradeAction,
+        TimeInForce,
+    },
+};
+
+=== src/core/contract.rs ===
+use smallvec::SmallVec;
+
+use crate::core::{
+    sequential::OrderId,
+    types::{Amount, BookOrder, CoreAmend, CoreConfig, CoreEvent, CoreOrder, OrderSide, Price},
+};
+
+pub trait Core {
+    fn new(config: CoreConfig) -> Self;
+    fn process(&mut self, order: CoreOrder) -> SmallVec<[CoreEvent; 16]>;
+    fn cancel(&mut self, order_id: OrderId, side: OrderSide) -> Option<CoreEvent>;
+    fn amend(&mut self, order_id: OrderId, side: OrderSide, amend: CoreAmend)
+    -> SmallVec<[CoreEvent; 16]>;
+
+    fn best_bid(&self) -> Option<Price>;
+    fn best_ask(&self) -> Option<Price>;
+    fn best_bid_level(&self) -> Option<(Price, Amount)>;
+    fn best_ask_level(&self) -> Option<(Price, Amount)>;
+    fn bid_levels(&self) -> impl Iterator<Item = (Price, Amount)> + '_;
+    fn ask_levels(&self) -> impl Iterator<Item = (Price, Amount)> + '_;
+    fn bid_orders(&self) -> impl Iterator<Item = &BookOrder> + '_;
+    fn ask_orders(&self) -> impl Iterator<Item = &BookOrder> + '_;
+}
+
+=== src/core/macros.rs ===
+macro_rules! impl_sequential {
+    ($($name:ident),* $(,)?) => {
+        $(
+            impl $crate::core::sequential::Sequential for $name {
+                fn next(&mut self) -> Self {
+                    let current = *self;
+                    match current.seq.checked_add(1) {
+                        Some(next_seq) => self.seq = next_seq,
+                        None => {
+                            self.seq = 0;
+                            self.epoch += 1;
+                        }
+                    }
+                    current
+                }
+            }
+        )*
+    };
+}
+
+macro_rules! impl_fixed_point {
+    ($($name:ident($inner:ty)),* $(,)?) => {
+        $(
+            impl $name {
+                pub const ZERO: Self = Self(0);
+                pub const ONE: Self = Self(1);
+                pub const MAX: Self = Self(<$inner>::MAX);
+                pub const MAX_ORDER: Self = Self(<$inner>::MAX >> (<$inner>::BITS / 2));
+
+                pub const fn new(raw: $inner) -> Self {
+                    Self(raw)
+                }
+
+                pub const fn raw(self) -> $inner {
+                    self.0
+                }
+
+                pub const fn is_zero(self) -> bool {
+                    self.0 == 0
+                }
+
+                pub const fn is_positive(self) -> bool {
+                    self.0 > 0
+                }
+
+                pub const fn is_valid_order(self) -> bool {
+                    self.0 > 0 && self.0 <= Self::MAX_ORDER.0
+                }
+
+                pub const fn is_multiple_of(self, step: Self) -> bool {
+                    step.0 > 0 && self.0.is_multiple_of(step.0)
+                }
+
+                pub fn checked_add(self, rhs: Self) -> ::core::option::Option<Self> {
+                    self.0.checked_add(rhs.0).map(Self)
+                }
+
+                pub fn checked_sub(self, rhs: Self) -> ::core::option::Option<Self> {
+                    self.0.checked_sub(rhs.0).map(Self)
+                }
+
+                pub fn saturating_add(self, rhs: Self) -> Self {
+                    Self(self.0.saturating_add(rhs.0))
+                }
+
+                pub fn saturating_sub(self, rhs: Self) -> Self {
+                    Self(self.0.saturating_sub(rhs.0))
+                }
+            }
+
+            impl $crate::core::types::FixedPoint for $name {
+                type Raw = $inner;
+
+                const ZERO: Self = Self::ZERO;
+                const ONE: Self = Self::ONE;
+                const MAX: Self = Self::MAX;
+                const MAX_ORDER: Self = Self::MAX_ORDER;
+
+                fn is_zero(self) -> bool {
+                    Self::is_zero(self)
+                }
+
+                fn is_positive(self) -> bool {
+                    Self::is_positive(self)
+                }
+
+                fn is_valid_order(self) -> bool {
+                    Self::is_valid_order(self)
+                }
+
+                fn is_multiple_of(self, step: Self) -> bool {
+                    Self::is_multiple_of(self, step)
+                }
+
+                fn into_raw(self) -> Self::Raw {
+                    self.0
+                }
+
+                fn checked_add(self, rhs: Self) -> ::core::option::Option<Self> {
+                    Self::checked_add(self, rhs)
+                }
+
+                fn checked_sub(self, rhs: Self) -> ::core::option::Option<Self> {
+                    Self::checked_sub(self, rhs)
+                }
+
+                fn saturating_add(self, rhs: Self) -> Self {
+                    Self::saturating_add(self, rhs)
+                }
+
+                fn saturating_sub(self, rhs: Self) -> Self {
+                    Self::saturating_sub(self, rhs)
+                }
+            }
+
+            impl ::core::fmt::Display for $name {
+                fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                    ::core::fmt::Display::fmt(&self.0, f)
+                }
+            }
+
+            impl ::core::ops::Add for $name {
+                type Output = Self;
+
+                fn add(self, rhs: Self) -> Self::Output {
+                    self.checked_add(rhs)
+                        .expect(concat!(stringify!($name), " overflow"))
+                }
+            }
+
+            impl ::core::ops::Sub for $name {
+                type Output = Self;
+
+                fn sub(self, rhs: Self) -> Self::Output {
+                    self.checked_sub(rhs)
+                        .expect(concat!(stringify!($name), " underflow"))
+                }
+            }
+
+            impl ::core::ops::AddAssign for $name {
+                fn add_assign(&mut self, rhs: Self) {
+                    *self = *self + rhs;
+                }
+            }
+
+            impl ::core::ops::SubAssign for $name {
+                fn sub_assign(&mut self, rhs: Self) {
+                    *self = *self - rhs;
+                }
+            }
+
+            impl ::core::iter::Sum for $name {
+                fn sum<I: ::core::iter::Iterator<Item = Self>>(iter: I) -> Self {
+                    iter.fold(Self::ZERO, |acc, x| acc + x)
+                }
+            }
+        )*
+    };
+}
+
+=== src/core/matcher.rs ===
+use std::cmp::min;
+
+use smallvec::SmallVec;
+
+use crate::{
+    Amount, CancelReason,
+    core::{
+        policies::PolicyChecker,
+        sequential::{Sequential, TradeId},
+        storage::BookSide,
+        types::{
+            BookOrder, CoreEvent, CoreTrade, OrderSide, PriceKey, ProcessOrder, SelfTradeAction,
+        },
+    },
+};
+
+pub struct Matcher {
+    policy_checker: PolicyChecker,
+}
+
+impl Matcher {
+    pub fn new(policy_checker: PolicyChecker) -> Self {
+        Self { policy_checker }
+    }
+
+    pub fn hard_match<K: PriceKey>(
+        &self,
+        aggressor: &mut ProcessOrder,
+        book: &mut BookSide<K>,
+        trade_id: &mut TradeId,
+    ) -> SmallVec<[CoreEvent; 16]> {
+        let mut events: SmallVec<[CoreEvent; 16]> = SmallVec::new();
+
+        while aggressor.amount.is_positive() {
+            let Some(maker_order_ref) = book.peek_best() else {
+                break;
+            };
+
+            let is_match = self.policy_checker.check_price_match(
+                aggressor.side,
+                maker_order_ref.price,
+                aggressor.price,
+                aggressor.is_market,
+            );
+
+            if !is_match {
+                break;
+            }
+
+            match self
+                .policy_checker
+                .check_self_trade(aggressor.user_id, maker_order_ref.user_id)
+            {
+                SelfTradeAction::Allow => {
+                    let trade_amount = min(aggressor.amount, maker_ref.amount);
+                    let Some(maker_order) = book.consume_best(trade_amount) else {
+                        break;
+                    };
+
+                    let (buyer_id, seller_id) = match aggressor.side {
+                        OrderSide::Buy => (aggressor.user_id, maker_order.user_id),
+                        OrderSide::Sell => (maker_order.user_id, aggressor.user_id),
+                    };
+
+                    events.push(CoreEvent::TradeExecuted(CoreTrade {
+                        trade_id: trade_id.next(),
+                        maker_order_id: maker_order.order_id,
+                        amount: trade_amount,
+                        buyer_id,
+                        seller_id,
+                        price: maker_order.price,
+                    }));
+
+                    aggressor.amount -= trade_amount;
+
+                    if maker_order.amount == trade_amount {
+                        events.push(CoreEvent::MakerFilled {
+                            order_id: maker_order.order_id,
+                        });
+                    }
+                }
+                SelfTradeAction::CancelTaker => {
+                    events.push(CoreEvent::OrderCancelled {
+                        order_id: aggressor.order_id,
+                        remaining_amount: aggressor.amount,
+                        reason: CancelReason::SelfTrade,
+                    });
+                    aggressor.amount = Amount::ZERO;
+                    break;
+                }
+                SelfTradeAction::CancelMaker => {
+                    if let Some(removed) = book.pop_best() {
+                        events.push(CoreEvent::MakerCancelled {
+                            order_id: removed.order_id,
+                            remaining_amount: removed.amount,
+                            reason: CancelReason::SelfTrade,
+                        });
+                    }
+                }
+                SelfTradeAction::CancelBoth => {
+                    if let Some(removed) = book.pop_best() {
+                        events.push(CoreEvent::MakerCancelled {
+                            order_id: removed.order_id,
+                            remaining_amount: removed.amount,
+                            reason: CancelReason::SelfTrade,
+                        });
+                    }
+                    events.push(CoreEvent::OrderCancelled {
+                        order_id: aggressor.order_id,
+                        remaining_amount: aggressor.amount,
+                        reason: CancelReason::SelfTrade,
+                    });
+                    aggressor.amount = Amount::ZERO;
+                    break;
+                }
+                SelfTradeAction::Allow => {}
+            }
+
+            let trade_amount = min(aggressor.amount, maker_order_ref.amount);
+            let maker_order = match book.consume_at(key, trade_amount) {
+                Some(o) => o,
+                None => break,
+            };
+
+            let trade = CoreTrade {
+                trade_id: trade_id.next(),
+                maker_order_id: maker_order.order_id,
+                amount: trade_amount,
+                buyer_id: match aggressor.side {
+                    OrderSide::Buy => aggressor.user_id,
+                    OrderSide::Sell => maker_order.user_id,
+                },
+                seller_id: match aggressor.side {
+                    OrderSide::Buy => maker_order.user_id,
+                    OrderSide::Sell => aggressor.user_id,
+                },
+                price: maker_order.price,
+            };
+
+            events.push(CoreEvent::TradeExecuted(trade));
+
+            aggressor.amount -= trade_amount;
+
+            if maker_order.amount == trade_amount {
+                events.push(CoreEvent::MakerFilled {
+                    order_id: maker_order.order_id,
+                });
+            }
+        }
+        events
+    }
+}
+
+=== src/core/policies.rs ===
+use uuid::Uuid;
+
+use crate::core::{
+    storage::BookSide,
+    types::{
+        Amount, CancelReason, CoreConfig, OrderSide, Price, PriceKey, ProcessOrder, RejectReason,
+        SelfTradeAction, TimeInForce,
+    },
+};
+
+#[derive(Debug, Clone, Copy)]
+pub struct PolicyChecker {
+    config: CoreConfig,
+}
+
+impl PolicyChecker {
+    pub fn new(config: CoreConfig) -> Self {
+        Self { config }
+    }
+
+    fn check_order_scalar<T: crate::core::types::FixedPoint>(
+        value: T,
+        reason: RejectReason,
+    ) -> Result<(), RejectReason> {
+        if !value.is_valid_order() {
+            return Err(reason);
+        }
+        Ok(())
+    }
+
+    pub fn check_amount(&self, amount: Amount) -> Result<(), RejectReason> {
+        Self::check_order_scalar(amount, RejectReason::InvalidAmount)
+    }
+
+    pub fn check_price(&self, price: Price) -> Result<(), RejectReason> {
+        Self::check_order_scalar(price, RejectReason::InvalidPrice)
+    }
+
+    pub fn check_post_only_tif(
+        &self,
+        post_only: bool,
+        tif: TimeInForce,
+    ) -> Result<(), RejectReason> {
+        if post_only && !matches!(tif, TimeInForce::GTC) {
+            return Err(RejectReason::PostOnlyViolation);
+        }
+        Ok(())
+    }
+
+    pub fn check_price_match(
+        &self,
+        side: OrderSide,
+        maker_price: Price,
+        aggressor_price: Price,
+        is_market: bool,
+    ) -> bool {
+        if is_market {
+            return true;
+        }
+        match side {
+            OrderSide::Buy => maker_price <= aggressor_price,
+            OrderSide::Sell => maker_price >= aggressor_price,
+        }
+    }
+
+    pub fn check_liquidity<K: PriceKey>(
+        &self,
+        order: &ProcessOrder,
+        book: &BookSide<K>,
+    ) -> Result<(), CancelReason> {
+        if !matches!(order.tif, TimeInForce::FOK) {
+            return Ok(());
+        }
+
+        let book_liquidity = match self.config.self_trade_action {
+            SelfTradeAction::Allow => book.get_all_liquidity(order.price, order.amount),
+            _ => book.get_non_self_liquidity(order.price, order.amount, order.user_id),
+        };
+
+        if order.amount > book_liquidity {
+            return Err(CancelReason::FokLiquidityShortage);
+        }
+        Ok(())
+    }
+
+    pub fn check_book_cross<K: PriceKey>(
+        &self,
+        side: OrderSide,
+        price: Price,
+        book: &BookSide<K>,
+    ) -> bool {
+        match side {
+            OrderSide::Buy => book.best_price().is_some_and(|p| price >= p),
+            OrderSide::Sell => book.best_price().is_some_and(|p| price <= p),
+        }
+    }
+
+    pub fn check_self_trade(&self, agressor_user_id: Uuid, order_user_id: Uuid) -> SelfTradeAction {
+        if agressor_user_id == order_user_id {
+            return self.config.self_trade_action;
+        }
+        SelfTradeAction::Allow
+    }
+}
+
+=== src/core/sequential.rs ===
+use serde::{Deserialize, Serialize};
+
+pub trait Sequential {
+    fn next(&mut self) -> Self;
+}
+
+#[derive(
+    Default, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+pub struct OrderId {
+    pub epoch: u64,
+    pub seq: u64,
+}
+
+#[derive(
+    Default, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+pub struct TradeId {
+    pub epoch: u64,
+    pub seq: u64,
+}
+
+impl_sequential!(OrderId, TradeId);
+
+=== src/core/storage.rs ===
+use std::{
+    cmp::min,
+    collections::{BTreeMap, btree_map::Entry as BTreeEntry, hash_map::Entry as HashEntry},
+};
+
+use rustc_hash::FxHashMap;
+use uuid::Uuid;
+
+use crate::core::{
+    sequential::OrderId,
+    types::{Amount, BookOrder, Price, PriceKey},
+};
+
+pub struct BookSide<K: PriceKey> {
+    orders: BTreeMap<(K, OrderId), BookOrder>,
+    liquidity_index: LiquidityIndex<K>,
+    index: OrderIndex,
+}
+
+impl<K: PriceKey> BookSide<K> {
+    pub fn new() -> Self {
+        BookSide {
+            orders: BTreeMap::new(),
+            liquidity_index: LiquidityIndex::new(),
+            index: OrderIndex::new(),
+        }
+    }
+
+    pub fn insert(&mut self, order: BookOrder) {
+        let key: (K, OrderId) = (K::from_price(order.price), order.order_id);
+        self.index.insert(order.order_id, order.price);
+        self.liquidity_index
+            .add_liquidity(K::from_price(order.price), order.user_id, order.amount);
+        self.orders.insert(key, order);
+    }
+
+    pub fn get(&self, order_id: OrderId) -> Option<&BookOrder> {
+        let price = *self.index.get(order_id)?;
+        let key = (K::from_price(price), order_id);
+        self.orders.get(&key)
+    }
+
+    pub fn amend_amount(&mut self, order_id: OrderId, new_amount: Amount) -> Option<BookOrder> {
+        let price = *self.index.get(order_id)?;
+        let key = (K::from_price(price), order_id);
+        let BTreeEntry::Occupied(mut entry) = self.orders.entry(key) else {
+            return None;
+        };
+        let old = *entry.get();
+        if new_amount >= old.amount || !new_amount.is_positive() {
+            return None;
+        }
+        let delta = old.amount - new_amount;
+        self.liquidity_index
+            .remove_liquidity(K::from_price(old.price), old.user_id, delta);
+        let updated = BookOrder {
+            amount: new_amount,
+            ..old
+        };
+        *entry.get_mut() = updated;
+        Some(updated)
+    }
+
+    pub fn remove(&mut self, order_id: OrderId) -> Option<BookOrder> {
+        let price = *self.index.get(order_id)?;
+        let key = (K::from_price(price), order_id);
+        let order = self.orders.remove(&key)?;
+        self.index.remove(order_id);
+        self.liquidity_index.remove_liquidity(
+            K::from_price(order.price),
+            order.user_id,
+            order.amount,
+        );
+        Some(order)
+    }
+
+    pub fn best_price(&self) -> Option<Price> {
+        self.orders
+            .keys()
+            .next()
+            .map(|(price_key, _)| price_key.as_price())
+    }
+
+    pub fn peek_best(&self) -> Option<&BookOrder> {
+        self.orders.first_key_value().map(|(_, order)| order)
+    }
+
+    pub fn peek_best_entry<F>(&self, filter: F) -> Option<((K, OrderId), &BookOrder)>
+    where
+        F: Fn(&BookOrder) -> bool,
+    {
+        self.orders
+            .iter()
+            .find(|(_, order)| filter(order))
+            .map(|(key, order)| (*key, order))
+    }
+
+    pub fn consume_best(&mut self, fill_amount: Amount) -> Option<BookOrder> {
+        let mut entry = self.orders.first_entry()?;
+        let snapshot = *entry.get();
+        let consumed = min(fill_amount, snapshot.amount);
+
+        self.liquidity_index.remove_liquidity(
+            K::from_price(snapshot.price),
+            snapshot.user_id,
+            consumed,
+        );
+
+        if snapshot.amount > consumed {
+            entry.get_mut().amount = snapshot.amount - consumed;
+        } else {
+            entry.remove();
+            self.index.remove(snapshot.order_id);
+        }
+
+        Some(snapshot)
+    }
+
+    pub fn pop_best(&mut self) -> Option<BookOrder> {
+        let (_, order) = self.orders.pop_first()?;
+        self.index.remove(order.order_id);
+        self.liquidity_index.remove_liquidity(
+            K::from_price(order.price),
+            order.user_id,
+            order.amount,
+        );
+        Some(order)
+    }
+
+    pub fn get_non_self_liquidity(&self, price: Price, amount: Amount, user_id: Uuid) -> Amount {
+        self.liquidity_index
+            .get_non_self_liquidity(K::from_price(price), amount, user_id)
+    }
+
+    pub fn get_all_liquidity(&self, price: Price, amount: Amount) -> Amount {
+        self.liquidity_index
+            .get_all_liquidity(K::from_price(price), amount)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &BookOrder> {
+        self.orders.values()
+    }
+
+    pub fn best_level(&self) -> Option<(Price, Amount)> {
+        self.liquidity_index
+            .levels
+            .first_key_value()
+            .map(|(k, level)| (k.as_price(), level.total))
+    }
+
+    pub fn levels(&self) -> impl Iterator<Item = (Price, Amount)> + '_ {
+        self.liquidity_index
+            .levels
+            .iter()
+            .map(|(k, level)| (k.as_price(), level.total))
+    }
+}
+
+struct Level {
+    total: Amount,
+    by_user: FxHashMap<Uuid, Amount>,
+}
+
+struct LiquidityIndex<K: PriceKey> {
+    levels: BTreeMap<K, Level>,
+}
+
+impl<K: PriceKey> LiquidityIndex<K> {
+    pub fn new() -> Self {
+        LiquidityIndex {
+            levels: BTreeMap::new(),
+        }
+    }
+
+    pub fn add_liquidity(&mut self, price: K, user_id: Uuid, amount: Amount) {
+        self.levels
+            .entry(price)
+            .and_modify(|level| level.total += amount)
+            .or_insert(Level {
+                total: amount,
+                by_user: FxHashMap::default(),
+            })
+            .by_user
+            .entry(user_id)
+            .and_modify(|a| *a += amount)
+            .or_insert(amount);
+    }
+
+    pub fn remove_liquidity(&mut self, price: K, user_id: Uuid, amount: Amount) {
+        let BTreeEntry::Occupied(mut entry) = self.levels.entry(price) else {
+            return;
+        };
+        let level = entry.get_mut();
+        if level.total <= amount {
+            entry.remove();
+            return;
+        }
+        level.total -= amount;
+        let HashEntry::Occupied(mut user_entry) = level.by_user.entry(user_id) else {
+            unreachable!("liquidity invariant violated: user missing in level.by_user");
+        };
+        if *user_entry.get() <= amount {
+            user_entry.remove();
+        } else {
+            *user_entry.get_mut() -= amount;
+        }
+    }
+
+    pub fn get_all_liquidity(&self, price: K, amount: Amount) -> Amount {
+        let mut total_amount = Amount::ZERO;
+        for (_, level) in self.levels.range(..=price) {
+            total_amount += level.total;
+            if total_amount >= amount {
+                break;
+            }
+        }
+        total_amount
+    }
+
+    pub fn get_non_self_liquidity(&self, price: K, amount: Amount, user_id: Uuid) -> Amount {
+        let mut total_amount = Amount::ZERO;
+        for (_, level) in self.levels.range(..=price) {
+            let user_amount = level.by_user.get(&user_id).copied().unwrap_or(Amount::ZERO);
+            total_amount += level.total - user_amount;
+            if total_amount >= amount {
+                break;
+            }
+        }
+        total_amount
+    }
+}
+
+struct OrderIndex {
+    index: FxHashMap<OrderId, Price>,
+}
+
+impl OrderIndex {
+    pub fn new() -> Self {
+        OrderIndex {
+            index: FxHashMap::default(),
+        }
+    }
+    pub fn insert(&mut self, order_id: OrderId, price: Price) {
+        self.index.insert(order_id, price);
+    }
+    pub fn remove(&mut self, order_id: OrderId) {
+        self.index.remove(&order_id);
+    }
+    pub fn get(&self, order_id: OrderId) -> Option<&Price> {
+        self.index.get(&order_id)
+    }
+}
+
+=== src/core/types.rs ===
+use std::{
+    cmp::Reverse,
+    iter::Sum,
+    ops::{Add, AddAssign, Sub, SubAssign},
+};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::core::sequential::{OrderId, TradeId};
+
+/// Common fixed-point arithmetic and validation contract for core scalar types.
+pub trait FixedPoint:
+    Copy + Eq + Ord + Add<Output = Self> + Sub<Output = Self> + AddAssign + SubAssign + Sum
+{
+    type Raw: Copy + Eq + Ord;
+
+    const ZERO: Self;
+    const ONE: Self;
+    const MAX: Self;
+    const MAX_ORDER: Self;
+
+    fn is_zero(self) -> bool;
+    fn is_positive(self) -> bool;
+    fn is_valid_order(self) -> bool;
+    fn is_multiple_of(self, step: Self) -> bool;
+    fn into_raw(self) -> Self::Raw;
+    fn checked_add(self, rhs: Self) -> Option<Self>;
+    fn checked_sub(self, rhs: Self) -> Option<Self>;
+    fn saturating_add(self, rhs: Self) -> Self;
+    fn saturating_sub(self, rhs: Self) -> Self;
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Price(pub u128);
+
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Amount(pub u128);
+
+impl_fixed_point!(Price(u128), Amount(u128));
+
+#[derive(Debug, Clone, Copy)]
+pub struct CoreConfig {
+    pub self_trade_action: SelfTradeAction,
+}
+
+impl Default for CoreConfig {
+    fn default() -> Self {
+        Self {
+            self_trade_action: SelfTradeAction::Allow,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OrderSide {
+    Buy,
+    Sell,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TimeInForce {
+    GTC, // Good Till Cancelled
+    IOC, // Immediate Or Cancel
+    FOK, // Fill Or Kill
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SelfTradeAction {
+    CancelBoth,
+    CancelMaker,
+    CancelTaker,
+    DecrementAndCancel,
+    #[default]
+    Allow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CancelReason {
+    UserRequest,
+    IocExpired,
+    SelfTrade,
+    FokLiquidityShortage,
+}
+
+impl std::fmt::Display for CancelReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CancelReason::UserRequest => write!(f, "UserRequest"),
+            CancelReason::IocExpired => write!(f, "IocExpired"),
+            CancelReason::SelfTrade => write!(f, "SelfTrade"),
+            CancelReason::FokLiquidityShortage => write!(f, "FokLiquidityShortage"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RejectReason {
+    PostOnlyViolation,
+    InvalidPrice,
+    InvalidTickSize,
+    InvalidAmount,
+    InvalidLotSize,
+    SymbolNotFound,
+    DuplicateClientOrderId,
+}
+
+impl std::fmt::Display for RejectReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RejectReason::PostOnlyViolation => write!(f, "PostOnlyViolation"),
+            RejectReason::InvalidPrice => write!(f, "InvalidPrice"),
+            RejectReason::InvalidTickSize => write!(f, "InvalidTickSize"),
+            RejectReason::InvalidAmount => write!(f, "InvalidAmount"),
+            RejectReason::InvalidLotSize => write!(f, "InvalidLotSize"),
+            RejectReason::SymbolNotFound => write!(f, "SymbolNotFound"),
+            RejectReason::DuplicateClientOrderId => write!(f, "DuplicateClientOrderId"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum CoreOrderType {
+    Market,
+    Limit {
+        price: Price,
+        tif: TimeInForce,
+        post_only: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CoreOrder {
+    pub user_id: Uuid,
+    pub side: OrderSide,
+    pub amount: Amount,
+    pub order_type: CoreOrderType,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CoreAmend {
+    pub new_amount: Option<Amount>,
+    pub new_price: Option<Price>,
+    pub post_only: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ProcessOrder {
+    pub order_id: OrderId,
+    pub user_id: Uuid,
+    pub side: OrderSide,
+    pub amount: Amount,
+    pub price: Price,
+    pub is_market: bool,
+    pub tif: TimeInForce,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BookOrder {
+    pub order_id: OrderId,
+    pub user_id: Uuid,
+    pub price: Price,
+    pub amount: Amount,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CoreTrade {
+    pub trade_id: TradeId,
+    pub maker_order_id: OrderId,
+    pub buyer_id: Uuid,
+    pub seller_id: Uuid,
+    pub price: Price,
+    pub amount: Amount,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum CoreEvent {
+    OrderPlaced {
+        order_id: OrderId,
+        amount: Amount,
+        price: Price,
+        side: OrderSide,
+    },
+    OrderAmended {
+        order_id: OrderId,
+        amount: Amount,
+        price: Price,
+        side: OrderSide,
+    },
+    TradeExecuted(CoreTrade),
+    MakerFilled {
+        order_id: OrderId,
+    },
+    OrderCancelled {
+        order_id: OrderId,
+        remaining_amount: Amount,
+        reason: CancelReason,
+    },
+    OrderRejected {
+        reason: RejectReason,
+    },
+}
+
+pub trait PriceKey: Ord + Copy + Clone {
+    fn from_price(price: Price) -> Self;
+    fn as_price(&self) -> Price;
+}
+
+impl PriceKey for Price {
+    fn as_price(&self) -> Price {
+        *self
+    }
+    fn from_price(price: Price) -> Self {
+        price
+    }
+}
+
+impl PriceKey for Reverse<Price> {
+    fn as_price(&self) -> Price {
+        self.0
+    }
+    fn from_price(price: Price) -> Self {
+        Reverse(price)
+    }
+}
+
+=== src/adapter/contract.rs ===
+use smallvec::SmallVec;
+
+use crate::adapter::{
+    external::{AmendOrder, ClientOrderId, EngineEvent, IncomingOrder, Price},
+    public_data::{Bbo, OrderBookSnapshot},
+};
+
+pub trait Engine {
+    fn process(&mut self, order: IncomingOrder) -> SmallVec<[EngineEvent; 16]>;
+    fn cancel_order(&mut self, client_order_id: ClientOrderId) -> Option<EngineEvent>;
+    fn amend_order(&mut self, amend: AmendOrder) -> SmallVec<[EngineEvent; 16]>;
+    fn best_bid(&self) -> Option<Price>;
+    fn best_ask(&self) -> Option<Price>;
+    fn bbo(&self) -> Bbo;
+    fn depth(&self, limit: usize) -> OrderBookSnapshot;
+}
+
+=== src/adapter/external.rs ===
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+pub use crate::core::types::{Amount, Price};
+use crate::core::{
+    sequential::TradeId,
+    types::{
+        CancelReason, CoreAmend, CoreConfig, CoreOrder, CoreOrderType, FixedPoint, OrderSide,
+        RejectReason, SelfTradeAction, TimeInForce,
+    },
+};
+
+pub type ClientOrderId = Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineConfigError {
+    InvalidTickSize,
+    InvalidLotSize,
+}
+
+impl std::fmt::Display for EngineConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EngineConfigError::InvalidTickSize => {
+                write!(f, "tick_size must be in 1..={}", Price::MAX_ORDER)
+            }
+            EngineConfigError::InvalidLotSize => {
+                write!(f, "lot_size must be in 1..={}", Amount::MAX_ORDER)
+            }
+        }
+    }
+}
+
+impl std::error::Error for EngineConfigError {}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EngineConfig {
+    pub self_trade_action: SelfTradeAction,
+    pub tick_size: Option<Price>,
+    pub lot_size: Option<Amount>,
+}
+
+impl EngineConfig {
+    pub fn with_self_trade_action(mut self, self_trade_action: SelfTradeAction) -> Self {
+        self.self_trade_action = self_trade_action;
+        self
+    }
+
+    pub fn with_tick_size(mut self, tick_size: Price) -> Self {
+        self.tick_size = Some(tick_size);
+        self
+    }
+
+    pub fn with_lot_size(mut self, lot_size: Amount) -> Self {
+        self.lot_size = Some(lot_size);
+        self
+    }
+}
+
+impl From<&EngineConfig> for CoreConfig {
+    fn from(config: &EngineConfig) -> Self {
+        CoreConfig {
+            self_trade_action: config.self_trade_action,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum OrderType {
+    Market,
+    Limit {
+        post_only: bool,
+        price: Price,
+        tif: TimeInForce,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IncomingOrder {
+    pub client_order_id: ClientOrderId,
+    pub user_id: Uuid,
+    pub side: OrderSide,
+    pub amount: Amount,
+    pub order_type: OrderType,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct AmendOrder {
+    pub client_order_id: ClientOrderId,
+    pub new_amount: Option<Amount>,
+    pub new_price: Option<Price>,
+    pub post_only: bool,
+}
+
+pub(crate) fn validate_order_step<T: FixedPoint>(
+    value: T,
+    step: Option<T>,
+    step_reason: RejectReason,
+) -> Result<(), RejectReason> {
+    if let Some(step) = step
+        && value.is_valid_order()
+        && !value.is_multiple_of(step)
+    {
+        return Err(step_reason);
+    }
+    Ok(())
+}
+
+pub(crate) fn to_core_order(
+    order: &IncomingOrder,
+    tick_size: Option<Price>,
+    lot_size: Option<Amount>,
+) -> Result<CoreOrder, RejectReason> {
+    validate_order_step(order.amount, lot_size, RejectReason::InvalidLotSize)?;
+
+    let order_type = match order.order_type {
+        OrderType::Market => CoreOrderType::Market,
+        OrderType::Limit {
+            post_only,
+            price,
+            tif,
+        } => {
+            validate_order_step(price, tick_size, RejectReason::InvalidTickSize)?;
+            CoreOrderType::Limit {
+                price,
+                tif,
+                post_only,
+            }
+        }
+    };
+
+    Ok(CoreOrder {
+        user_id: order.user_id,
+        side: order.side,
+        amount: order.amount,
+        order_type,
+    })
+}
+
+pub(crate) fn to_core_amend(
+    amend: &AmendOrder,
+    tick_size: Option<Price>,
+    lot_size: Option<Amount>,
+) -> Result<CoreAmend, RejectReason> {
+    if let Some(new_amount) = amend.new_amount {
+        validate_order_step(new_amount, lot_size, RejectReason::InvalidLotSize)?;
+    }
+    if let Some(new_price) = amend.new_price {
+        validate_order_step(new_price, tick_size, RejectReason::InvalidTickSize)?;
+    }
+
+    Ok(CoreAmend {
+        new_amount: amend.new_amount,
+        new_price: amend.new_price,
+        post_only: amend.post_only,
+    })
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Trade {
+    pub amount: Amount,
+    pub buyer_id: Uuid,
+    pub price: Price,
+    pub seller_id: Uuid,
+    pub trade_id: TradeId,
+    pub maker_order_id: ClientOrderId,
+    pub taker_order_id: ClientOrderId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum EngineEvent {
+    OrderPlaced {
+        order_id: ClientOrderId,
+        amount: Amount,
+        price: Price,
+        side: OrderSide,
+    },
+    OrderAmended {
+        order_id: ClientOrderId,
+        amount: Amount,
+        price: Price,
+        side: OrderSide,
+    },
+    TradeExecuted(Trade),
+    OrderCancelled {
+        order_id: ClientOrderId,
+        remaining_amount: Amount,
+        reason: CancelReason,
+    },
+    OrderRejected {
+        order_id: ClientOrderId,
+        reason: RejectReason,
+    },
+}
+
+=== src/adapter/id_map.rs ===
+use rustc_hash::FxHashMap;
+
+use crate::{
+    adapter::external::ClientOrderId,
+    core::{sequential::OrderId, types::OrderSide},
+};
+
+#[derive(Default)]
+pub struct OrderIdMap {
+    by_order: FxHashMap<OrderId, ClientOrderId>,
+    by_client: FxHashMap<ClientOrderId, (OrderId, OrderSide)>,
+}
+
+impl OrderIdMap {
+    pub fn new() -> Self {
+        Self {
+            by_order: FxHashMap::default(),
+            by_client: FxHashMap::default(),
+        }
+    }
+
+    pub fn insert(&mut self, order_id: OrderId, client_order_id: ClientOrderId, side: OrderSide) {
+        self.by_order.insert(order_id, client_order_id);
+        self.by_client.insert(client_order_id, (order_id, side));
+    }
+
+    pub fn get(&self, order_id: OrderId) -> Option<ClientOrderId> {
+        self.by_order.get(&order_id).copied()
+    }
+
+    pub fn contains_client(&self, client_order_id: ClientOrderId) -> bool {
+        self.by_client.contains_key(&client_order_id)
+    }
+
+    pub fn get_by_client(&self, client_order_id: ClientOrderId) -> Option<(OrderId, OrderSide)> {
+        self.by_client.get(&client_order_id).copied()
+    }
+
+    pub fn remove(&mut self, order_id: OrderId) -> Option<ClientOrderId> {
+        let cid = self.by_order.remove(&order_id)?;
+        if let Some((mapped_id, _)) = self.by_client.get(&cid)
+            && *mapped_id == order_id
+        {
+            self.by_client.remove(&cid);
+        }
+        Some(cid)
+    }
+}
+
+=== src/adapter/logger.rs ===
+use std::fmt::Write;
+
+use smallvec::SmallVec;
+use uuid::Uuid;
+
+use crate::{
+    adapter::{
+        MatchEngine,
+        external::{ClientOrderId, EngineEvent, IncomingOrder, OrderType, Trade},
+    },
+    core::{
+        CoreEngine,
+        contract::Core,
+        matcher::Matcher,
+        policies::PolicyChecker,
+        sequential::TradeId,
+        storage::BookSide,
+        types::{BookOrder, OrderSide, Price, PriceKey},
+    },
+};
+
+const RESET: &str = "\x1b[0m";
+const BOLD: &str = "\x1b[1m";
+const DIM: &str = "\x1b[2m";
+const RED: &str = "\x1b[31m";
+const GREEN: &str = "\x1b[32m";
+const YELLOW: &str = "\x1b[33m";
+const BLUE: &str = "\x1b[34m";
+const MAGENTA: &str = "\x1b[35m";
+const CYAN: &str = "\x1b[36m";
+const BRIGHT_GREEN: &str = "\x1b[92m";
+const BRIGHT_RED: &str = "\x1b[91m";
+const BRIGHT_CYAN: &str = "\x1b[96m";
+
+pub trait Logger {
+    fn log_to(&self, out: &mut String);
+
+    fn to_log(&self) -> String {
+        let mut out = String::new();
+        self.log_to(&mut out);
+        out
+    }
+}
+
+fn short_uuid(id: Uuid) -> String {
+    id.to_string()[..8].to_string()
+}
+
+fn short_cid(cid: ClientOrderId) -> String {
+    short_uuid(cid)
+}
+
+fn fmt_trade_id(trade_id: TradeId) -> String {
+    if trade_id.epoch == 0 {
+        format!("#{}", trade_id.seq)
+    } else {
+        format!("#{}:{}", trade_id.epoch, trade_id.seq)
+    }
+}
+
+fn fmt_side(side: OrderSide) -> &'static str {
+    match side {
+        OrderSide::Buy => "BUY ",
+        OrderSide::Sell => "SELL",
+    }
+}
+
+fn fmt_order_type(order_type: &OrderType) -> String {
+    match order_type {
+        OrderType::Market => "MARKET".to_string(),
+        OrderType::Limit {
+            post_only,
+            price,
+            tif,
+        } => {
+            let po = if *post_only { " [POST_ONLY]" } else { "" };
+            format!("LIMIT {price} {:?}{po}", tif)
+        }
+    }
+}
+
+impl Logger for IncomingOrder {
+    fn log_to(&self, out: &mut String) {
+        let _ = writeln!(
+            out,
+            "[cid:{}] [{}] {} {:<8} {}",
+            short_cid(self.client_order_id),
+            short_uuid(self.user_id),
+            fmt_side(self.side),
+            self.amount,
+            fmt_order_type(&self.order_type)
+        );
+    }
+}
+
+impl Logger for BookOrder {
+    fn log_to(&self, out: &mut String) {
+        let _ = writeln!(
+            out,
+            "     · {}:{} [{}] {} @ {}",
+            self.order_id.epoch,
+            self.order_id.seq,
+            short_uuid(self.user_id),
+            self.amount,
+            self.price
+        );
+    }
+}
+
+impl Logger for Trade {
+    fn log_to(&self, out: &mut String) {
+        let _ = writeln!(
+            out,
+            "     * TRADE {:<3}: {} @ {}  (maker cid:{} <- taker cid:{}, buyer [{}], seller [{}])",
+            fmt_trade_id(self.trade_id),
+            self.amount,
+            self.price,
+            short_cid(self.maker_order_id),
+            short_cid(self.taker_order_id),
+            short_uuid(self.buyer_id),
+            short_uuid(self.seller_id)
+        );
+    }
+}
+
+impl Logger for EngineEvent {
+    fn log_to(&self, out: &mut String) {
+        match self {
+            EngineEvent::OrderPlaced {
+                order_id,
+                amount,
+                price,
+                side,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "     + PLACED {} {} @ {} (cid:{})",
+                    fmt_side(*side).trim(),
+                    amount,
+                    price,
+                    short_cid(*order_id)
+                );
+            }
+            EngineEvent::OrderAmended {
+                order_id,
+                amount,
+                price,
+                side,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "     ~ AMENDED {} {} @ {} (cid:{})",
+                    fmt_side(*side).trim(),
+                    amount,
+                    price,
+                    short_cid(*order_id)
+                );
+            }
+            EngineEvent::TradeExecuted(trade) => trade.log_to(out),
+            EngineEvent::OrderCancelled {
+                remaining_amount,
+                reason,
+                ..
+            } => {
+                let _ = writeln!(
+                    out,
+                    "     x CANCELLED ({reason}, left={})",
+                    remaining_amount
+                );
+            }
+            EngineEvent::OrderRejected { reason, .. } => {
+                let _ = writeln!(out, "     ! REJECTED ({reason})");
+            }
+        }
+    }
+}
+
+impl Logger for [EngineEvent] {
+    fn log_to(&self, out: &mut String) {
+        if self.is_empty() {
+            let _ = writeln!(out, "     - NO_EVENTS");
+            return;
+        }
+        for event in self {
+            event.log_to(out);
+        }
+    }
+}
+
+impl<K: PriceKey> Logger for BookSide<K> {
+    fn log_to(&self, out: &mut String) {
+        let best = self
+            .best_price()
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let _ = writeln!(out, "  BOOK_SIDE best={best}");
+        for order in self.iter() {
+            order.log_to(out);
+        }
+    }
+}
+
+impl Logger for PolicyChecker {
+    fn log_to(&self, out: &mut String) {
+        let _ = writeln!(
+            out,
+            "[POLICY] amount | price | post_only(market/limit+BBO) | liquidity(FOK) | price_match | self_trade"
+        );
+    }
+}
+
+impl Logger for Matcher {
+    fn log_to(&self, out: &mut String) {
+        let _ = writeln!(out, "[MATCHER] hard_match FIFO (price-time priority)");
+    }
+}
+
+impl Logger for CoreEngine {
+    fn log_to(&self, out: &mut String) {
+        let _ = writeln!(
+            out,
+            "[CORE] CoreEngine initialized (self_trade={:?})",
+            self.config.self_trade_action
+        );
+        let policy = PolicyChecker::new(self.config);
+        policy.log_to(out);
+        Matcher::new(policy).log_to(out);
+    }
+}
+
+impl<C: Core + Logger> Logger for MatchEngine<C> {
+    fn log_to(&self, out: &mut String) {
+        self.core().log_to(out);
+    }
+}
+
+impl<C: Core> MatchEngine<C> {
+    fn log_book_side_orders<'a>(
+        &self,
+        label: &str,
+        best: Option<Price>,
+        orders: impl Iterator<Item = &'a BookOrder>,
+        out: &mut String,
+    ) {
+        let best = best
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let _ = writeln!(out, "{label}:  BOOK_SIDE best={best}");
+        for order in orders {
+            let cid = self
+                .id_map()
+                .get(order.order_id)
+                .map(short_cid)
+                .unwrap_or_else(|| "--------".to_string());
+            let _ = writeln!(
+                out,
+                "     · {}:{} [cid:{}] [{}] {} @ {}",
+                order.order_id.epoch,
+                order.order_id.seq,
+                cid,
+                short_uuid(order.user_id),
+                order.amount,
+                order.price
+            );
+        }
+    }
+
+    pub fn log_book(&self, out: &mut String) {
+        let _ = writeln!(out, "\n[FINAL BOOK]");
+        self.log_book_side_orders(
+            "BIDS",
+            self.core().best_bid(),
+            self.core().bid_orders(),
+            out,
+        );
+        self.log_book_side_orders(
+            "ASKS",
+            self.core().best_ask(),
+            self.core().ask_orders(),
+            out,
+        );
+    }
+
+    pub fn process_logged(
+        &mut self,
+        seq: u64,
+        order: IncomingOrder,
+        out: &mut String,
+    ) -> SmallVec<[EngineEvent; 16]> {
+        let _ = write!(out, "\n#{:<3} ", seq);
+        order.log_to(out);
+
+        let events = self.process(order);
+        events.as_slice().log_to(out);
+
+        let best_bid = self
+            .core()
+            .best_bid()
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let best_ask = self
+            .core()
+            .best_ask()
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let _ = writeln!(out, "     BBO: {best_bid} x {best_ask}");
+
+        events
+    }
+}
+
+pub struct LogDiff<'a> {
+    pub expected: &'a str,
+    pub actual: &'a str,
+}
+
+#[derive(Default)]
+struct ParsedLog {
+    steps: Vec<(String, Vec<String>)>,
+    final_book: Vec<String>,
+}
+
+struct DiffItem {
+    header: String,
+    expected_lines: Vec<String>,
+    actual_lines: Vec<String>,
+}
+
+struct DiffResult {
+    total_steps: usize,
+    matched: usize,
+    mismatched: usize,
+    book_diff: bool,
+    step_passed: Vec<(String, bool)>,
+    items: Vec<DiffItem>,
+    expected_book: Vec<String>,
+    actual_book: Vec<String>,
+}
+
+fn parse_log(input: &str) -> ParsedLog {
+    let mut parsed = ParsedLog::default();
+    let mut current_step: Option<(String, Vec<String>)> = None;
+    let mut in_final_book = false;
+
+    for raw_line in input.lines() {
+        let line = raw_line.trim_end();
+        if line.is_empty() || line.starts_with("# ") || line == "#" {
+            continue;
+        }
+        if line == "[FINAL BOOK]" {
+            if let Some(step) = current_step.take() {
+                parsed.steps.push(step);
+            }
+            in_final_book = true;
+            continue;
+        }
+        if in_final_book {
+            parsed.final_book.push(line.to_string());
+            continue;
+        }
+        if line.starts_with('#') {
+            if let Some(step) = current_step.take() {
+                parsed.steps.push(step);
+            }
+            current_step = Some((line.to_string(), Vec::new()));
+        } else if let Some((_, lines)) = &mut current_step {
+            lines.push(line.to_string());
+        }
+    }
+
+    if let Some(step) = current_step.take() {
+        parsed.steps.push(step);
+    }
+
+    parsed
+}
+
+fn compute_diff(expected: &str, actual: &str) -> DiffResult {
+    let exp = parse_log(expected);
+    let act = parse_log(actual);
+
+    let total_steps = exp.steps.len().max(act.steps.len());
+    let mut matched = 0usize;
+    let mut step_passed = Vec::with_capacity(total_steps);
+    let mut items = Vec::new();
+
+    for i in 0..total_steps {
+        let exp_step = exp.steps.get(i);
+        let act_step = act.steps.get(i);
+
+        let header = act_step
+            .or(exp_step)
+            .map(|(h, _)| h.clone())
+            .unwrap_or_else(|| format!("#{}", i + 1));
+
+        match (exp_step, act_step) {
+            (Some((eh, el)), Some((ah, al))) if eh == ah && el == al => {
+                matched += 1;
+                step_passed.push((header, true));
+            }
+            _ => {
+                step_passed.push((header.clone(), false));
+
+                let mut expected_lines = Vec::new();
+                if let Some((eh, el)) = exp_step {
+                    if Some(eh) != act_step.map(|(ah, _)| ah) {
+                        expected_lines.push(eh.clone());
+                    }
+                    expected_lines.extend(el.iter().cloned());
+                } else {
+                    expected_lines.push("<none>".to_string());
+                }
+
+                let mut actual_lines = Vec::new();
+                if let Some((ah, al)) = act_step {
+                    if Some(ah) != exp_step.map(|(eh, _)| eh) {
+                        actual_lines.push(ah.clone());
+                    }
+                    actual_lines.extend(al.iter().cloned());
+                } else {
+                    actual_lines.push("<none>".to_string());
+                }
+
+                items.push(DiffItem {
+                    header,
+                    expected_lines,
+                    actual_lines,
+                });
+            }
+        }
+    }
+
+    let book_diff = !exp.final_book.is_empty() && exp.final_book != act.final_book;
+    let mismatched = total_steps - matched;
+
+    DiffResult {
+        total_steps,
+        matched,
+        mismatched,
+        book_diff,
+        step_passed,
+        items,
+        expected_book: exp.final_book,
+        actual_book: act.final_book,
+    }
+}
+
+impl Logger for LogDiff<'_> {
+    fn log_to(&self, out: &mut String) {
+        let diff = compute_diff(self.expected, self.actual);
+        let _ = writeln!(
+            out,
+            "[DIFF SUMMARY] total_steps={} matched={} mismatched={} book_diff={}",
+            diff.total_steps, diff.matched, diff.mismatched, diff.book_diff
+        );
+
+        if diff.items.is_empty() && !diff.book_diff {
+            let _ = writeln!(out, "OK: no differences found.");
+            return;
+        }
+
+        for item in &diff.items {
+            let _ = writeln!(out, "\n[DIFF] {}", item.header);
+            let _ = writeln!(out, "  - expected:");
+            for line in &item.expected_lines {
+                let _ = writeln!(out, "    {line}");
+            }
+            let _ = writeln!(out, "  + actual:");
+            for line in &item.actual_lines {
+                let _ = writeln!(out, "    {line}");
+            }
+        }
+
+        if diff.book_diff {
+            let _ = writeln!(out, "\n[DIFF] [FINAL BOOK]");
+            let _ = writeln!(out, "  - expected:");
+            for line in &diff.expected_book {
+                let _ = writeln!(out, "    {line}");
+            }
+            let _ = writeln!(out, "  + actual:");
+            for line in &diff.actual_book {
+                let _ = writeln!(out, "    {line}");
+            }
+        }
+    }
+}
+
+pub struct TestReport<'a> {
+    pub orders_count: usize,
+    pub trades_count: usize,
+    pub placed_count: usize,
+    pub cancelled_count: usize,
+    pub rejected_count: usize,
+    pub expected: &'a str,
+    pub actual: &'a str,
+}
+
+impl<'a> TestReport<'a> {
+    pub fn from_results(
+        results: &[Vec<EngineEvent>],
+        expected: &'a str,
+        actual: &'a str,
+    ) -> Self {
+        let mut trades_count = 0;
+        let mut placed_count = 0;
+        let mut cancelled_count = 0;
+        let mut rejected_count = 0;
+
+        for events in results {
+            for event in events {
+                match event {
+                    EngineEvent::TradeExecuted(_) => trades_count += 1,
+                    EngineEvent::OrderPlaced { .. } => placed_count += 1,
+                    EngineEvent::OrderAmended { .. } => {}
+                    EngineEvent::OrderCancelled { .. } => cancelled_count += 1,
+                    EngineEvent::OrderRejected { .. } => rejected_count += 1,
+                }
+            }
+        }
+
+        Self {
+            orders_count: results.len(),
+            trades_count,
+            placed_count,
+            cancelled_count,
+            rejected_count,
+            expected,
+            actual,
+        }
+    }
+
+    pub fn render(&self, colored: bool) -> String {
+        let mut out = String::new();
+        let diff = compute_diff(self.expected, self.actual);
+        let parsed_actual = parse_log(self.actual);
+
+        let c = |code: &'static str| -> &'static str {
+            if colored { code } else { "" }
+        };
+
+        let _ = writeln!(
+            out,
+            "{}{}╔══════════════════════════════════════════════════════════════════════════╗{}",
+            c(BOLD),
+            c(BRIGHT_CYAN),
+            c(RESET)
+        );
+        let _ = writeln!(
+            out,
+            "{}{}║                     MATCH ENGINE — TEST RUN REPORT                       ║{}",
+            c(BOLD),
+            c(BRIGHT_CYAN),
+            c(RESET)
+        );
+        let _ = writeln!(
+            out,
+            "{}{}╚══════════════════════════════════════════════════════════════════════════╝{}",
+            c(BOLD),
+            c(BRIGHT_CYAN),
+            c(RESET)
+        );
+
+        let _ = writeln!(
+            out,
+            "\n{}Orders:{} {}  |  {}Trades:{} {}  |  {}Placed:{} {}  |  {}Cancelled:{} {}  |  {}Rejected:{} {}",
+            c(BOLD),
+            c(RESET),
+            self.orders_count,
+            c(BRIGHT_GREEN),
+            c(RESET),
+            self.trades_count,
+            c(BLUE),
+            c(RESET),
+            self.placed_count,
+            c(YELLOW),
+            c(RESET),
+            self.cancelled_count,
+            c(BRIGHT_RED),
+            c(RESET),
+            self.rejected_count,
+        );
+
+        let all_ok = diff.mismatched == 0 && !diff.book_diff;
+        let status_badge = if all_ok {
+            format!("{}{} PASS {}", c(BOLD), c(BRIGHT_GREEN), c(RESET))
+        } else {
+            format!("{}{} FAIL {}", c(BOLD), c(BRIGHT_RED), c(RESET))
+        };
+        let _ = writeln!(
+            out,
+            "{}Result:{} [{}]  {}/{} steps matched, {} mismatched, final_book={}\n",
+            c(BOLD),
+            c(RESET),
+            status_badge,
+            diff.matched,
+            diff.total_steps,
+            diff.mismatched,
+            if diff.book_diff {
+                format!("{}DIFF{}", c(BRIGHT_RED), c(RESET))
+            } else {
+                format!("{}OK{}", c(BRIGHT_GREEN), c(RESET))
+            }
+        );
+
+        let _ = writeln!(out, "{}── Steps ─────────────────────────────────────────────────────────────────{}", c(DIM), c(RESET));
+        for (idx, (header, lines)) in parsed_actual.steps.iter().enumerate() {
+            let passed = diff.step_passed.get(idx).map(|(_, p)| *p).unwrap_or(false);
+            let badge = if passed {
+                format!("{}[PASS]{}", c(GREEN), c(RESET))
+            } else {
+                format!("{}[FAIL]{}", c(BRIGHT_RED), c(RESET))
+            };
+            let colored_header = colorize_header(header, colored);
+            let _ = writeln!(out, "{badge} {colored_header}");
+            for line in lines {
+                let _ = writeln!(out, "       {}", colorize_event_line(line, colored));
+            }
+        }
+
+        if !parsed_actual.final_book.is_empty() {
+            let _ = writeln!(
+                out,
+                "\n{}── Final Book ────────────────────────────────────────────────────────────{}",
+                c(DIM),
+                c(RESET)
+            );
+            for line in &parsed_actual.final_book {
+                if line.starts_with("BIDS:") {
+                    let _ = writeln!(out, "{}{}{}", c(GREEN), line, c(RESET));
+                } else if line.starts_with("ASKS:") {
+                    let _ = writeln!(out, "{}{}{}", c(MAGENTA), line, c(RESET));
+                } else {
+                    let _ = writeln!(out, "{}{}{}", c(DIM), line, c(RESET));
+                }
+            }
+        }
+
+        if !diff.items.is_empty() || diff.book_diff {
+            let _ = writeln!(
+                out,
+                "\n{}── Diff Details ──────────────────────────────────────────────────────────{}",
+                c(BOLD),
+                c(RESET)
+            );
+            for item in &diff.items {
+                let _ = writeln!(out, "{}{}[DIFF]{} {}", c(BOLD), c(BRIGHT_RED), c(RESET), item.header);
+                for line in &item.expected_lines {
+                    let _ = writeln!(out, "  {}- {}{}", c(RED), line, c(RESET));
+                }
+                for line in &item.actual_lines {
+                    let _ = writeln!(out, "  {}+ {}{}", c(GREEN), line, c(RESET));
+                }
+            }
+            if diff.book_diff {
+                let _ = writeln!(out, "{}{}[DIFF]{} [FINAL BOOK]", c(BOLD), c(BRIGHT_RED), c(RESET));
+                for line in &diff.expected_book {
+                    let _ = writeln!(out, "  {}- {}{}", c(RED), line, c(RESET));
+                }
+                for line in &diff.actual_book {
+                    let _ = writeln!(out, "  {}+ {}{}", c(GREEN), line, c(RESET));
+                }
+            }
+        }
+
+        out
+    }
+
+    pub fn print_colored(&self) {
+        print!("{}", self.render(true));
+    }
+}
+
+impl Logger for TestReport<'_> {
+    fn log_to(&self, out: &mut String) {
+        out.push_str(&self.render(false));
+    }
+}
+
+fn colorize_header(line: &str, colored: bool) -> String {
+    if !colored {
+        return line.to_string();
+    }
+    if line.contains(" BUY  ") {
+        line.replacen(" BUY  ", &format!(" {GREEN}{BOLD}BUY {RESET} "), 1)
+    } else if line.contains(" SELL ") {
+        line.replacen(" SELL ", &format!(" {MAGENTA}{BOLD}SELL{RESET} "), 1)
+    } else {
+        line.to_string()
+    }
+}
+
+fn colorize_event_line(line: &str, colored: bool) -> String {
+    let trimmed = line.trim_start();
+    if !colored {
+        return trimmed.to_string();
+    }
+    if trimmed.starts_with('*') {
+        format!("{BRIGHT_GREEN}{trimmed}{RESET}")
+    } else if trimmed.starts_with('+') || trimmed.starts_with('~') {
+        format!("{CYAN}{trimmed}{RESET}")
+    } else if trimmed.starts_with('x') {
+        format!("{YELLOW}{trimmed}{RESET}")
+    } else if trimmed.starts_with('!') {
+        format!("{BRIGHT_RED}{trimmed}{RESET}")
+    } else if trimmed.starts_with("BBO:") || trimmed.starts_with('-') {
+        format!("{DIM}{trimmed}{RESET}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub struct Log;
+
+#[allow(dead_code)]
+impl Log {
+    pub fn order(count: u64, order: &IncomingOrder) {
+        print!("#{:<3} ", count);
+        print!("{}", order.to_log());
+    }
+
+    pub fn events(events: &[EngineEvent]) {
+        print!("{}", events.to_log());
+    }
+}
+
+=== src/adapter/public_data.rs ===
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    adapter::external::Trade,
+    core::{
+        sequential::TradeId,
+        types::{Amount, OrderSide, Price},
+    },
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PriceLevel {
+    pub price: Price,
+    pub amount: Amount,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Bbo {
+    pub bid: Option<PriceLevel>,
+    pub ask: Option<PriceLevel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OrderBookSnapshot {
+    pub bids: Vec<PriceLevel>,
+    pub asks: Vec<PriceLevel>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicTrade {
+    pub trade_id: TradeId,
+    pub price: Price,
+    pub amount: Amount,
+    pub aggressor_side: OrderSide,
+}
+
+impl PublicTrade {
+    pub fn from_trade(trade: &Trade, aggressor_side: OrderSide) -> Self {
+        Self {
+            trade_id: trade.trade_id,
+            price: trade.price,
+            amount: trade.amount,
+            aggressor_side,
+        }
+    }
+}
+
+=== benches/match_engine.rs ===
+use std::{hint::black_box, time::Duration};
+
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use match_engine::{
+    Amount, ClientOrderId, EngineConfig, EngineEvent, IncomingOrder, MatchEngine, OrderSide,
+    OrderType, Price, SelfTradeAction, TimeInForce,
+};
+use uuid::Uuid;
+
+const UNIT_AMOUNT: u128 = 1_000_000;
+
+/// Детерминированный LCG-генератор для воспроизводимых сценариев без зависимости `rand`.
+#[derive(Clone, Copy)]
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0
+    }
+
+    #[inline]
+    fn gen_range(&mut self, upper: usize) -> usize {
+        ((self.next_u64() >> 16) as usize) % upper
+    }
+
+    fn shuffle<T>(&mut self, slice: &mut [T]) {
+        for i in (1..slice.len()).rev() {
+            let j = self.gen_range(i + 1);
+            slice.swap(i, j);
+        }
+    }
+}
+
+#[inline]
+fn price_cents(cents: i64) -> Price {
+    Price::new(cents as u128)
+}
+
+#[inline]
+fn cid(id: u128) -> ClientOrderId {
+    Uuid::from_u128(0x0000_0001_0000_0000_0000_0000_0000_0000 + id)
+}
+
+#[inline]
+fn user(idx: usize) -> Uuid {
+    Uuid::from_u128(0x0000_0002_0000_0000_0000_0000_0000_0000 + idx as u128)
+}
+
+#[inline]
+fn make_limit(
+    id: u128,
+    user_idx: usize,
+    side: OrderSide,
+    amount_units: u128,
+    cents: i64,
+    tif: TimeInForce,
+    post_only: bool,
+) -> IncomingOrder {
+    IncomingOrder {
+        client_order_id: cid(id),
+        user_id: user(user_idx),
+        side,
+        amount: Amount(amount_units * UNIT_AMOUNT),
+        order_type: OrderType::Limit {
+            post_only,
+            price: price_cents(cents),
+            tif,
+        },
+    }
+}
+
+#[inline]
+fn make_market(id: u128, user_idx: usize, side: OrderSide, amount_units: u128) -> IncomingOrder {
+    IncomingOrder {
+        client_order_id: cid(id),
+        user_id: user(user_idx),
+        side,
+        amount: Amount(amount_units * UNIT_AMOUNT),
+        order_type: OrderType::Market,
+    }
+}
+
+/// Строит прогретый стакан с заданным числом ценовых уровней и ордеров на уровень.
+fn build_warm_book(
+    self_trade_action: SelfTradeAction,
+    levels_per_side: usize,
+    orders_per_level: usize,
+    users_count: usize,
+    amount_units: u128,
+) -> (MatchEngine, Vec<ClientOrderId>, u128) {
+    let mut engine: MatchEngine = MatchEngine::new(EngineConfig {
+        self_trade_action,
+        ..EngineConfig::default()
+    });
+    let mut active_cids = Vec::with_capacity(levels_per_side * orders_per_level * 2);
+    let mut next_id = 1u128;
+
+    for lvl in 0..levels_per_side {
+        let bid_cents = 9_999 - lvl as i64;
+        let ask_cents = 10_001 + lvl as i64;
+        for ord in 0..orders_per_level {
+            let u = (lvl * orders_per_level + ord) % users_count;
+            let bid_id = next_id;
+            next_id += 1;
+            engine.process(make_limit(
+                bid_id,
+                u,
+                OrderSide::Buy,
+                amount_units,
+                bid_cents,
+                TimeInForce::GTC,
+                false,
+            ));
+            active_cids.push(cid(bid_id));
+
+            let ask_id = next_id;
+            next_id += 1;
+            engine.process(make_limit(
+                ask_id,
+                u,
+                OrderSide::Sell,
+                amount_units,
+                ask_cents,
+                TimeInForce::GTC,
+                false,
+            ));
+            active_cids.push(cid(ask_id));
+        }
+    }
+
+    (engine, active_cids, next_id)
+}
+
+// ============================================================
+// 1. Построение стакана (GTC Insert без пересечения спреда)
+// ============================================================
+fn bench_book_building(c: &mut Criterion) {
+    let mut group = c.benchmark_group("1. Book Building (GTC Insert)");
+    let mut rng = Rng::new(42);
+
+    for total_orders in [1_000usize, 10_000, 50_000] {
+        let mut orders = Vec::with_capacity(total_orders);
+        for i in 0..total_orders {
+            let side = if i % 2 == 0 {
+                OrderSide::Buy
+            } else {
+                OrderSide::Sell
+            };
+            let level_offset = rng.gen_range(200) as i64;
+            let cents = match side {
+                OrderSide::Buy => 9_999 - level_offset,
+                OrderSide::Sell => 10_001 + level_offset,
+            };
+            orders.push(make_limit(
+                (i + 1) as u128,
+                rng.gen_range(32),
+                side,
+                1 + (rng.gen_range(10) as u128),
+                cents,
+                TimeInForce::GTC,
+                false,
+            ));
+        }
+
+        group.throughput(Throughput::Elements(total_orders as u64));
+        if total_orders >= 50_000 {
+            group.sample_size(20);
+        } else {
+            group.sample_size(50);
+        }
+
+        group.bench_with_input(
+            BenchmarkId::from_parameter(total_orders),
+            &orders,
+            |b, input| {
+                b.iter_batched(
+                    || (input.clone(), MatchEngine::default()),
+                    |(batch, mut engine)| {
+                        for order in batch {
+                            black_box(engine.process(order));
+                        }
+                        engine // Drop большого стакана вне таймера
+                    },
+                    BatchSize::PerIteration,
+                );
+            },
+        );
+    }
+
+    group.finish();
+}
+
+// ============================================================
+// 2. Steady-State: постановка и отмена на прогретом стакане
+// ============================================================
+fn bench_steady_state_cancel(c: &mut Criterion) {
+    let mut group = c.benchmark_group("2. Steady-State Insert & Cancel");
+
+    // 2a. Одиночный цикл place + cancel на фоне стакана из 5 000 ордеров (100 уровней/сторона)
+    let (mut engine, _, mut next_id) = build_warm_book(SelfTradeAction::Allow, 100, 25, 32, 10);
+    let mut rng = Rng::new(1337);
+
+    group.bench_function("place + cancel (5k resting)", |b| {
+        b.iter(|| {
+            let id = next_id;
+            next_id += 1;
+            let side = if id % 2 == 0 {
+                OrderSide::Buy
+            } else {
+                OrderSide::Sell
+            };
+            let offset = rng.gen_range(100) as i64;
+            let cents = match side {
+                OrderSide::Buy => 9_999 - offset,
+                OrderSide::Sell => 10_001 + offset,
+            };
+            let order = make_limit(
+                id,
+                (id as usize) % 32,
+                side,
+                5,
+                cents,
+                TimeInForce::GTC,
+                false,
+            );
+            black_box(engine.process(order));
+            black_box(engine.cancel_order(cid(id)));
+        });
+    });
+
+    // 2b. Батч из 5 000 случайных отмен (голова/середина/хвост уровней)
+    const CANCEL_COUNT: usize = 5_000;
+    group.throughput(Throughput::Elements(CANCEL_COUNT as u64));
+    group.sample_size(30);
+    group.bench_function("random cancel batch (5k orders)", |b| {
+        let mut shuffle_rng = Rng::new(777);
+        b.iter_batched(
+            || {
+                let (book, mut cids, _) = build_warm_book(SelfTradeAction::Allow, 100, 25, 32, 10);
+                shuffle_rng.shuffle(&mut cids);
+                (book, cids)
+            },
+            |(mut book, cids)| {
+                for order_cid in cids {
+                    black_box(book.cancel_order(order_cid));
+                }
+                book
+            },
+            BatchSize::PerIteration,
+        );
+    });
+
+    group.finish();
+}
+
+// ============================================================
+// 3. Матчинг и пробой уровней (Crossing / Deep Sweep)
+// ============================================================
+fn bench_matching(c: &mut Criterion) {
+    let mut group = c.benchmark_group("3. Matching & Sweep");
+
+    // 3a. 10 000 последовательных пересечений 1-к-1 (IOC против 100 уровней по 100 ордеров)
+    const TRADES_1TO1: usize = 10_000;
+    group.throughput(Throughput::Elements(TRADES_1TO1 as u64));
+    group.sample_size(25);
+    group.bench_function("1-to-1 crossing (10k IOC trades)", |b| {
+        b.iter_batched(
+            || {
+                let mut engine = MatchEngine::default();
+                let mut next_id = 1u128;
+                for lvl in 0..100 {
+                    let cents = 10_001 + lvl as i64;
+                    for u in 0..100 {
+                        engine.process(make_limit(
+                            next_id,
+                            u % 32,
+                            OrderSide::Sell,
+                            10,
+                            cents,
+                            TimeInForce::GTC,
+                            false,
+                        ));
+                        next_id += 1;
+                    }
+                }
+                let mut takers = Vec::with_capacity(TRADES_1TO1);
+                for i in 0..TRADES_1TO1 {
+                    takers.push(make_limit(
+                        next_id + i as u128,
+                        33 + (i % 8),
+                        OrderSide::Buy,
+                        10,
+                        10_100,
+                        TimeInForce::IOC,
+                        false,
+                    ));
+                }
+                (engine, takers)
+            },
+            |(mut engine, takers)| {
+                for order in takers {
+                    black_box(engine.process(order));
+                }
+                engine
+            },
+            BatchSize::PerIteration,
+        );
+    });
+
+    // 3b. Глубокий пробой одним Market-ордером: 100 уровней x 50 ордеров = 5 000 мейкеров
+    const SWEEP_MAKERS: usize = 5_000;
+    group.throughput(Throughput::Elements(SWEEP_MAKERS as u64));
+    group.sample_size(30);
+    group.bench_function("market sweep (100 levels x 50 makers)", |b| {
+        b.iter_batched(
+            || {
+                let mut engine = MatchEngine::default();
+                let mut next_id = 1u128;
+                for lvl in 0..100 {
+                    let cents = 10_001 + lvl as i64;
+                    for u in 0..50 {
+                        engine.process(make_limit(
+                            next_id,
+                            u % 32,
+                            OrderSide::Sell,
+                            10,
+                            cents,
+                            TimeInForce::GTC,
+                            false,
+                        ));
+                        next_id += 1;
+                    }
+                }
+                let sweep = make_market(next_id, 99, OrderSide::Buy, 50_000);
+                (engine, sweep)
+            },
+            |(mut engine, sweep)| {
+                black_box(engine.process(sweep));
+                engine
+            },
+            BatchSize::PerIteration,
+        );
+    });
+
+    // 3c. Пробой одного плотного уровня: 1 уровень x 5 000 мейкеров
+    group.bench_function("market sweep (1 level x 5k makers)", |b| {
+        b.iter_batched(
+            || {
+                let mut engine = MatchEngine::default();
+                for i in 0..SWEEP_MAKERS {
+                    engine.process(make_limit(
+                        (i + 1) as u128,
+                        i % 32,
+                        OrderSide::Sell,
+                        10,
+                        10_001,
+                        TimeInForce::GTC,
+                        false,
+                    ));
+                }
+                let sweep = make_market((SWEEP_MAKERS + 1) as u128, 99, OrderSide::Buy, 50_000);
+                (engine, sweep)
+            },
+            |(mut engine, sweep)| {
+                black_box(engine.process(sweep));
+                engine
+            },
+            BatchSize::PerIteration,
+        );
+    });
+
+    group.finish();
+}
+
+// ============================================================
+// 4. Стресс-тест Self-Trade Prevention (Skip)
+// ============================================================
+fn bench_stp_skip(c: &mut Criterion) {
+    let mut group = c.benchmark_group("4. STP Skip Stress");
+    const TAKER_STEPS: usize = 100;
+    group.throughput(Throughput::Elements(TAKER_STEPS as u64));
+    group.sample_size(25);
+
+    for own_front_orders in [50usize, 250, 500] {
+        group.bench_with_input(
+            BenchmarkId::new("skip own orders in front", own_front_orders),
+            &own_front_orders,
+            |b, &own_count| {
+                b.iter_batched(
+                    || {
+                        let mut engine: MatchEngine = MatchEngine::new(EngineConfig {
+                            self_trade_action: SelfTradeAction::Skip,
+                            ..EngineConfig::default()
+                        });
+                        let mut next_id = 1u128;
+
+                        // Свои ордера пользователя 1 в голове стакана (10 лучших уровней)
+                        for i in 0..own_count {
+                            engine.process(make_limit(
+                                next_id,
+                                1,
+                                OrderSide::Sell,
+                                5,
+                                10_001 + (i % 10) as i64,
+                                TimeInForce::GTC,
+                                false,
+                            ));
+                            next_id += 1;
+                        }
+
+                        // Чужая ликвидность пользователя 2 сразу за ними
+                        for _ in 0..TAKER_STEPS {
+                            engine.process(make_limit(
+                                next_id,
+                                2,
+                                OrderSide::Sell,
+                                5,
+                                10_020,
+                                TimeInForce::GTC,
+                                false,
+                            ));
+                            next_id += 1;
+                        }
+
+                        let mut takers = Vec::with_capacity(TAKER_STEPS);
+                        for i in 0..TAKER_STEPS {
+                            takers.push(make_limit(
+                                next_id + i as u128,
+                                1,
+                                OrderSide::Buy,
+                                5,
+                                10_020,
+                                TimeInForce::IOC,
+                                false,
+                            ));
+                        }
+                        (engine, takers)
+                    },
+                    |(mut engine, takers)| {
+                        for order in takers {
+                            black_box(engine.process(order));
+                        }
+                        engine
+                    },
+                    BatchSize::PerIteration,
+                );
+            },
+        );
+    }
+
+    group.finish();
+}
+
+// ============================================================
+// 5. FOK-проверка ликвидности на глубоком стакане (200 уровней)
+// ============================================================
+fn bench_fok_liquidity(c: &mut Criterion) {
+    let mut group = c.benchmark_group("5. FOK Liquidity Check (200 levels)");
+
+    // 5a. Отказ по нехватке ликвидности (стакан не мутирует — чистый steady-state замер)
+    let (mut engine_allow, _, mut next_allow) =
+        build_warm_book(SelfTradeAction::Allow, 200, 10, 32, 10);
+    // 200 уровней * 10 ордеров * 10 = 20_000 суммарного объёма по ask -> просим 20_001
+    group.bench_function("FOK shortage scan (Allow, 200 levels)", |b| {
+        b.iter(|| {
+            let id = next_allow;
+            next_allow += 1;
+            black_box(engine_allow.process(make_limit(
+                id,
+                0,
+                OrderSide::Buy,
+                20_001,
+                10_200,
+                TimeInForce::FOK,
+                false,
+            )));
+        });
+    });
+
+    let (mut engine_skip, _, mut next_skip) =
+        build_warm_book(SelfTradeAction::Skip, 200, 10, 32, 10);
+    group.bench_function("FOK shortage scan (Skip, 200 levels)", |b| {
+        b.iter(|| {
+            let id = next_skip;
+            next_skip += 1;
+            black_box(engine_skip.process(make_limit(
+                id,
+                0,
+                OrderSide::Buy,
+                20_001,
+                10_200,
+                TimeInForce::FOK,
+                false,
+            )));
+        });
+    });
+
+    // 5b. FOK проходит уже на 1-м уровне при глубокой лимитной цене (проверка раннего выхода)
+    const FOK_HITS: usize = 500;
+    group.throughput(Throughput::Elements(FOK_HITS as u64));
+    group.sample_size(25);
+    group.bench_function("FOK hit on best level (early exit, 500 orders)", |b| {
+        b.iter_batched(
+            || {
+                let mut engine: MatchEngine = MatchEngine::new(EngineConfig {
+                    self_trade_action: SelfTradeAction::Skip,
+                    ..EngineConfig::default()
+                });
+                let mut next_id = 1u128;
+                // Много ликвидности на лучшем уровне 100.01 и ещё 199 уровней сверху
+                for lvl in 0..200 {
+                    let count = if lvl == 0 { 500 } else { 5 };
+                    for u in 0..count {
+                        engine.process(make_limit(
+                            next_id,
+                            1 + (u % 16),
+                            OrderSide::Sell,
+                            10,
+                            10_001 + lvl as i64,
+                            TimeInForce::GTC,
+                            false,
+                        ));
+                        next_id += 1;
+                    }
+                }
+                let mut foks = Vec::with_capacity(FOK_HITS);
+                for i in 0..FOK_HITS {
+                    foks.push(make_limit(
+                        next_id + i as u128,
+                        0,
+                        OrderSide::Buy,
+                        5,
+                        10_200,
+                        TimeInForce::FOK,
+                        false,
+                    ));
+                }
+                (engine, foks)
+            },
+            |(mut engine, foks)| {
+                for order in foks {
+                    black_box(engine.process(order));
+                }
+                engine
+            },
+            BatchSize::PerIteration,
+        );
+    });
+
+    group.finish();
+}
+
+// ============================================================
+// 6. Реалистичный смешанный поток (MFT Simulation)
+// ============================================================
+#[derive(Clone)]
+enum FlowOp {
+    Place(IncomingOrder),
+    CancelRandom(usize),
+}
+
+fn generate_mixed_flow(seed: u64, ops_count: usize, start_id: u128) -> Vec<FlowOp> {
+    let mut rng = Rng::new(seed);
+    let mut next_id = start_id;
+    let mut mid_cents: i64 = 10_000;
+    let mut ops = Vec::with_capacity(ops_count);
+
+    for _ in 0..ops_count {
+        // Небольшое случайное блуждание мида в диапазоне 98.00..102.00
+        let step = rng.gen_range(5) as i64 - 2;
+        mid_cents = (mid_cents + step).clamp(9_800, 10_200);
+
+        let roll = rng.gen_range(100);
+        if roll < 35 {
+            ops.push(FlowOp::CancelRandom(rng.next_u64() as usize));
+            continue;
+        }
+
+        let id = next_id;
+        next_id += 1;
+        let user_idx = rng.gen_range(16);
+        let side = if rng.gen_range(2) == 0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+
+        let order = if roll < 75 {
+            // 40% — пассивный GTC на расстоянии 1..30 тиков от мида
+            let offset = 1 + rng.gen_range(30) as i64;
+            let cents = match side {
+                OrderSide::Buy => mid_cents - offset,
+                OrderSide::Sell => mid_cents + offset,
+            };
+            make_limit(
+                id,
+                user_idx,
+                side,
+                1 + rng.gen_range(15) as u128,
+                cents,
+                TimeInForce::GTC,
+                false,
+            )
+        } else if roll < 85 {
+            // 10% — PostOnly вокруг спреда
+            let offset = rng.gen_range(10) as i64;
+            let cents = match side {
+                OrderSide::Buy => mid_cents - offset,
+                OrderSide::Sell => mid_cents + offset,
+            };
+            make_limit(
+                id,
+                user_idx,
+                side,
+                1 + rng.gen_range(10) as u128,
+                cents,
+                TimeInForce::GTC,
+                true,
+            )
+        } else if roll < 95 {
+            // 10% — агрессивный IOC/FOK через спред
+            let offset = rng.gen_range(12) as i64;
+            let cents = match side {
+                OrderSide::Buy => mid_cents + offset,
+                OrderSide::Sell => mid_cents - offset,
+            };
+            let tif = if roll < 91 {
+                TimeInForce::IOC
+            } else {
+                TimeInForce::FOK
+            };
+            make_limit(
+                id,
+                user_idx,
+                side,
+                1 + rng.gen_range(20) as u128,
+                cents,
+                tif,
+                false,
+            )
+        } else {
+            // 5% — Market-ордер
+            make_market(id, user_idx, side, 1 + rng.gen_range(25) as u128)
+        };
+
+        ops.push(FlowOp::Place(order));
+    }
+
+    ops
+}
+
+fn bench_mixed_flow(c: &mut Criterion) {
+    let mut group = c.benchmark_group("6. Realistic Mixed Flow");
+    group.measurement_time(Duration::from_secs(10));
+
+    for ops_count in [10_000usize, 50_000] {
+        group.throughput(Throughput::Elements(ops_count as u64));
+        group.sample_size(if ops_count >= 50_000 { 15 } else { 30 });
+
+        let ops = generate_mixed_flow(20261210, ops_count, 100_000);
+
+        group.bench_with_input(BenchmarkId::from_parameter(ops_count), &ops, |b, flow| {
+            b.iter_batched(
+                || {
+                    let (engine, initial_cids, _) =
+                        build_warm_book(SelfTradeAction::Skip, 60, 16, 16, 10);
+                    let mut active = Vec::with_capacity(initial_cids.len() + flow.len());
+                    active.extend_from_slice(&initial_cids);
+                    (engine, active, flow.clone())
+                },
+                |(mut engine, mut active, flow)| {
+                    for op in flow {
+                        match op {
+                            FlowOp::Place(order) => {
+                                let events = engine.process(order);
+                                for ev in &events {
+                                    if let EngineEvent::OrderPlaced { order_id, .. } = ev {
+                                        active.push(*order_id);
+                                    }
+                                }
+                                black_box(events);
+                            }
+                            FlowOp::CancelRandom(pick) => {
+                                if !active.is_empty() {
+                                    let idx = pick % active.len();
+                                    let cid = active.swap_remove(idx);
+                                    black_box(engine.cancel_order(cid));
+                                }
+                            }
+                        }
+                    }
+                    engine
+                },
+                BatchSize::PerIteration,
+            );
+        });
+    }
+
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_book_building,
+    bench_steady_state_cancel,
+    bench_matching,
+    bench_stp_skip,
+    bench_fok_liquidity,
+    bench_mixed_flow,
+);
+criterion_main!(benches);
