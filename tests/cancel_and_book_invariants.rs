@@ -382,12 +382,8 @@ impl NaiveBook {
                 .orders
                 .iter()
                 .filter(|o| match (incoming.side, o.side) {
-                    (OrderSide::Buy, OrderSide::Sell) => {
-                        o.user_id != incoming.user_id && o.price <= raw_price
-                    }
-                    (OrderSide::Sell, OrderSide::Buy) => {
-                        o.user_id != incoming.user_id && o.price >= raw_price
-                    }
+                    (OrderSide::Buy, OrderSide::Sell) => o.price <= raw_price,
+                    (OrderSide::Sell, OrderSide::Buy) => o.price >= raw_price,
                     _ => false,
                 })
                 .map(|o| o.amount)
@@ -410,8 +406,8 @@ impl NaiveBook {
                 .iter()
                 .enumerate()
                 .filter(|(_, o)| match (incoming.side, o.side) {
-                    (OrderSide::Buy, OrderSide::Sell) => o.user_id != incoming.user_id,
-                    (OrderSide::Sell, OrderSide::Buy) => o.user_id != incoming.user_id,
+                    (OrderSide::Buy, OrderSide::Sell) => true,
+                    (OrderSide::Sell, OrderSide::Buy) => true,
                     _ => false,
                 })
                 .filter(|(_, o)| {
@@ -559,7 +555,7 @@ fn events_signature(events: &[EngineEvent]) -> Vec<String> {
 #[test]
 fn differential_test_matches_reference_book_across_2500_random_ops() {
     let mut engine: MatchEngine = MatchEngine::new(EngineConfig {
-        self_trade_action: SelfTradeAction::Skip,
+        self_trade_action: SelfTradeAction::Allow,
         ..EngineConfig::default()
     });
     let mut reference = NaiveBook::new();
@@ -593,7 +589,7 @@ fn differential_test_matches_reference_book_across_2500_random_ops() {
         } else {
             OrderSide::Sell
         };
-        let uid = ((next_u64() >> 16) % 6) + 1; // Only 6 users -> frequent STP Skip interactions
+        let uid = ((next_u64() >> 16) % 6) + 1; // Repeated users exercise Allow self-match behavior.
         let cents = 9_985 + (((next_u64() >> 16) % 30) as u128);
         let amt = (((next_u64() >> 16) % 12) + 1) as u128 * 1_000_000;
 

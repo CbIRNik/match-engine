@@ -174,7 +174,7 @@ fn rejects_zero_and_over_max_prices() {
 #[test]
 fn post_only_rules_on_both_sides_and_non_gtc_tifs() {
     let mut engine: MatchEngine = MatchEngine::new(EngineConfig {
-        self_trade_action: SelfTradeAction::Skip,
+        self_trade_action: SelfTradeAction::Allow,
         ..EngineConfig::default()
     });
 

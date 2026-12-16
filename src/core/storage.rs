@@ -85,16 +85,6 @@ impl<K: PriceKey> BookSide<K> {
         self.orders.first_key_value().map(|(_, order)| order)
     }
 
-    pub fn peek_best_entry<F>(&self, filter: F) -> Option<((K, OrderId), &BookOrder)>
-    where
-        F: Fn(&BookOrder) -> bool,
-    {
-        self.orders
-            .iter()
-            .find(|(_, order)| filter(order))
-            .map(|(key, order)| (*key, order))
-    }
-
     pub fn consume_best(&mut self, fill_amount: Amount) -> Option<BookOrder> {
         let mut entry = self.orders.first_entry()?;
         let snapshot = *entry.get();

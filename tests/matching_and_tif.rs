@@ -186,7 +186,7 @@ fn crossing_gtc_places_remainder_at_aggressor_price() {
 #[test]
 fn fok_multi_level_fill_and_atomic_shortage_preservation() {
     let mut engine: MatchEngine = MatchEngine::new(EngineConfig {
-        self_trade_action: SelfTradeAction::Skip,
+        self_trade_action: SelfTradeAction::Allow,
         ..EngineConfig::default()
     });
 

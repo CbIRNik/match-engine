@@ -382,79 +382,87 @@ fn bench_matching(c: &mut Criterion) {
 }
 
 // ============================================================
-// 4. Стресс-тест Self-Trade Prevention (Skip)
+// 4. Стресс-тест Self-Trade Prevention
 // ============================================================
-fn bench_stp_skip(c: &mut Criterion) {
-    let mut group = c.benchmark_group("4. STP Skip Stress");
+fn bench_stp(c: &mut Criterion) {
+    let mut group = c.benchmark_group("4. STP Stress");
     const TAKER_STEPS: usize = 100;
     group.throughput(Throughput::Elements(TAKER_STEPS as u64));
     group.sample_size(25);
 
-    for own_front_orders in [50usize, 250, 500] {
-        group.bench_with_input(
-            BenchmarkId::new("skip own orders in front", own_front_orders),
-            &own_front_orders,
-            |b, &own_count| {
-                b.iter_batched(
-                    || {
-                        let mut engine: MatchEngine = MatchEngine::new(EngineConfig {
-                            self_trade_action: SelfTradeAction::Skip,
-                            ..EngineConfig::default()
-                        });
-                        let mut next_id = 1u128;
+    for (action, action_name) in [
+        (SelfTradeAction::CancelMaker, "CancelMaker"),
+        (SelfTradeAction::CancelTaker, "CancelTaker"),
+    ] {
+        for own_front_orders in [50usize, 250, 500] {
+            group.bench_with_input(
+                BenchmarkId::new(
+                    format!("{action_name}: own orders in front"),
+                    own_front_orders,
+                ),
+                &own_front_orders,
+                |b, &own_count| {
+                    b.iter_batched(
+                        || {
+                            let mut engine: MatchEngine = MatchEngine::new(EngineConfig {
+                                self_trade_action: action,
+                                ..EngineConfig::default()
+                            });
+                            let mut next_id = 1u128;
 
-                        // Свои ордера пользователя 1 в голове стакана (10 лучших уровней)
-                        for i in 0..own_count {
-                            engine.process(make_limit(
-                                next_id,
-                                1,
-                                OrderSide::Sell,
-                                5,
-                                10_001 + (i % 10) as i64,
-                                TimeInForce::GTC,
-                                false,
-                            ));
-                            next_id += 1;
-                        }
+                            // Свои ордера пользователя 1 в голове стакана (10 лучших уровней)
+                            for i in 0..own_count {
+                                engine.process(make_limit(
+                                    next_id,
+                                    1,
+                                    OrderSide::Sell,
+                                    5,
+                                    10_001 + (i % 10) as i64,
+                                    TimeInForce::GTC,
+                                    false,
+                                ));
+                                next_id += 1;
+                            }
 
-                        // Чужая ликвидность пользователя 2 сразу за ними
-                        for _ in 0..TAKER_STEPS {
-                            engine.process(make_limit(
-                                next_id,
-                                2,
-                                OrderSide::Sell,
-                                5,
-                                10_020,
-                                TimeInForce::GTC,
-                                false,
-                            ));
-                            next_id += 1;
-                        }
+                            // Чужая ликвидность пользователя 2 сразу за ними
+                            for _ in 0..TAKER_STEPS {
+                                engine.process(make_limit(
+                                    next_id,
+                                    2,
+                                    OrderSide::Sell,
+                                    5,
+                                    10_020,
+                                    TimeInForce::GTC,
+                                    false,
+                                ));
+                                next_id += 1;
+                            }
 
-                        let mut takers = Vec::with_capacity(TAKER_STEPS);
-                        for i in 0..TAKER_STEPS {
-                            takers.push(make_limit(
-                                next_id + i as u128,
-                                1,
-                                OrderSide::Buy,
-                                5,
-                                10_020,
-                                TimeInForce::IOC,
-                                false,
-                            ));
-                        }
-                        (engine, takers)
-                    },
-                    |(mut engine, takers)| {
-                        for order in takers {
-                            black_box(engine.process(order));
-                        }
-                        engine
-                    },
-                    BatchSize::PerIteration,
-                );
-            },
-        );
+                            let mut takers = Vec::with_capacity(TAKER_STEPS);
+                            for i in 0..TAKER_STEPS {
+                                takers.push(make_limit(
+                                    next_id + i as u128,
+                                    1,
+                                    OrderSide::Buy,
+                                    5,
+                                    10_020,
+                                    TimeInForce::IOC,
+                                    false,
+                                ));
+                            }
+                            (engine, takers)
+                        },
+                        |(mut engine, takers)| {
+                            for order in takers {
+                                black_box(engine.process(order));
+                            }
+                            engine
+                        },
+                        BatchSize::PerIteration,
+                    );
+                },
+            );
+        }
     }
 
     group.finish();
@@ -486,13 +494,13 @@ fn bench_fok_liquidity(c: &mut Criterion) {
         });
     });
 
-    let (mut engine_skip, _, mut next_skip) =
-        build_warm_book(SelfTradeAction::Skip, 200, 10, 32, 10);
-    group.bench_function("FOK shortage scan (Skip, 200 levels)", |b| {
+    let (mut engine_cancel_maker, _, mut next_cancel_maker) =
+        build_warm_book(SelfTradeAction::CancelMaker, 200, 10, 32, 10);
+    group.bench_function("FOK shortage scan (CancelMaker, 200 levels)", |b| {
         b.iter(|| {
-            let id = next_skip;
-            next_skip += 1;
-            black_box(engine_skip.process(make_limit(
+            let id = next_cancel_maker;
+            next_cancel_maker += 1;
+            black_box(engine_cancel_maker.process(make_limit(
                 id,
                 0,
                 OrderSide::Buy,
@@ -512,7 +520,7 @@ fn bench_fok_liquidity(c: &mut Criterion) {
         b.iter_batched(
             || {
                 let mut engine: MatchEngine = MatchEngine::new(EngineConfig {
-                    self_trade_action: SelfTradeAction::Skip,
+                    self_trade_action: SelfTradeAction::CancelMaker,
                     ..EngineConfig::default()
                 });
                 let mut next_id = 1u128;
@@ -672,7 +680,7 @@ fn bench_mixed_flow(c: &mut Criterion) {
             b.iter_batched(
                 || {
                     let (engine, initial_cids, _) =
-                        build_warm_book(SelfTradeAction::Skip, 60, 16, 16, 10);
+                        build_warm_book(SelfTradeAction::CancelMaker, 60, 16, 16, 10);
                     let mut active = Vec::with_capacity(initial_cids.len() + flow.len());
                     active.extend_from_slice(&initial_cids);
                     (engine, active, flow.clone())
@@ -713,7 +721,7 @@ criterion_group!(
     bench_book_building,
     bench_steady_state_cancel,
     bench_matching,
-    bench_stp_skip,
+    bench_stp,
     bench_fok_liquidity,
     bench_mixed_flow,
 );

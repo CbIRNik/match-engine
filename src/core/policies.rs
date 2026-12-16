@@ -1,12 +1,19 @@
-use uuid::Uuid;
-
 use crate::core::{
+    sequential::OrderId,
     storage::BookSide,
     types::{
-        Amount, CancelReason, CoreConfig, OrderSide, Price, PriceKey, ProcessOrder, RejectReason,
+        Amount, CoreConfig, OrderSide, Price, PriceKey, ProcessOrder, RejectReason,
         SelfTradeAction, TimeInForce,
     },
 };
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FokPreflight {
+    Ready,
+    LiquidityShortage,
+    SelfTrade { maker_order_id: OrderId },
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct PolicyChecker {
@@ -57,9 +64,13 @@ impl PolicyChecker {
         if is_market {
             return true;
         }
+        Self::prices_cross(side, aggressor_price, maker_price)
+    }
+
+    fn prices_cross(side: OrderSide, aggressor_price: Price, maker_price: Price) -> bool {
         match side {
-            OrderSide::Buy => maker_price <= aggressor_price,
-            OrderSide::Sell => maker_price >= aggressor_price,
+            OrderSide::Buy => aggressor_price >= maker_price,
+            OrderSide::Sell => aggressor_price <= maker_price,
         }
     }
 
@@ -67,20 +78,40 @@ impl PolicyChecker {
         &self,
         order: &ProcessOrder,
         book: &BookSide<K>,
-    ) -> Result<(), CancelReason> {
+    ) -> FokPreflight {
         if !matches!(order.tif, TimeInForce::FOK) {
-            return Ok(());
+            return FokPreflight::Ready;
         }
 
         let book_liquidity = match self.config.self_trade_action {
             SelfTradeAction::Allow => book.get_all_liquidity(order.price, order.amount),
-            _ => book.get_non_self_liquidity(order.price, order.amount, order.user_id),
+            SelfTradeAction::CancelMaker => {
+                book.get_non_self_liquidity(order.price, order.amount, order.user_id)
+            }
+            SelfTradeAction::CancelTaker | SelfTradeAction::CancelBoth => {
+                let mut available = Amount::ZERO;
+                for maker in book.iter() {
+                    if !self.check_price_match(order.side, maker.price, order.price, false) {
+                        break;
+                    }
+                    if maker.user_id == order.user_id {
+                        return FokPreflight::SelfTrade {
+                            maker_order_id: maker.order_id,
+                        };
+                    }
+                    available += maker.amount;
+                    if available >= order.amount {
+                        return FokPreflight::Ready;
+                    }
+                }
+                available
+            }
         };
 
         if order.amount > book_liquidity {
-            return Err(CancelReason::FokLiquidityShortage);
+            return FokPreflight::LiquidityShortage;
         }
-        Ok(())
+        FokPreflight::Ready
     }
 
     pub fn check_book_cross<K: PriceKey>(
@@ -89,10 +120,8 @@ impl PolicyChecker {
         price: Price,
         book: &BookSide<K>,
     ) -> bool {
-        match side {
-            OrderSide::Buy => book.best_price().is_some_and(|p| price >= p),
-            OrderSide::Sell => book.best_price().is_some_and(|p| price <= p),
-        }
+        book.best_price()
+            .is_some_and(|best_price| Self::prices_cross(side, price, best_price))
     }
 
     pub fn check_self_trade(&self, agressor_user_id: Uuid, order_user_id: Uuid) -> SelfTradeAction {

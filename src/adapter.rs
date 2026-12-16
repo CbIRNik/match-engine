@@ -92,7 +92,7 @@ impl<C: Core> MatchEngine<C> {
         let replaced = !matches!(
             core_events.as_slice(),
             [CoreEvent::OrderRejected { .. }] | [CoreEvent::OrderAmended { .. }]
-        );
+        ) && !core_events.is_empty();
         if replaced {
             self.id_map.remove(old_order_id);
         }
@@ -161,6 +161,21 @@ impl<C: Core> MatchEngine<C> {
                 }
                 CoreEvent::MakerFilled { order_id } => {
                     self.id_map.remove(order_id);
+                }
+                CoreEvent::MakerCancelled {
+                    order_id,
+                    remaining_amount,
+                    reason,
+                } => {
+                    let maker_client_order_id = self
+                        .id_map
+                        .remove(order_id)
+                        .expect("cancelled maker order_id must exist in OrderIdMap");
+                    events.push(EngineEvent::OrderCancelled {
+                        order_id: maker_client_order_id,
+                        remaining_amount,
+                        reason,
+                    });
                 }
                 CoreEvent::OrderCancelled {
                     remaining_amount,

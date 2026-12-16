@@ -15,12 +15,12 @@ use smallvec::{SmallVec, smallvec};
 use crate::core::{
     contract::Core,
     matcher::Matcher,
-    policies::PolicyChecker,
+    policies::{FokPreflight, PolicyChecker},
     sequential::{OrderId, Sequential, TradeId},
     storage::BookSide,
     types::{
         Amount, BookOrder, CancelReason, CoreAmend, CoreConfig, CoreEvent, CoreOrder,
-        CoreOrderType, OrderSide, Price, ProcessOrder, RejectReason, TimeInForce,
+        CoreOrderType, OrderSide, Price, ProcessOrder, RejectReason, SelfTradeAction, TimeInForce,
     },
 };
 
@@ -232,12 +232,36 @@ impl CoreEngine {
             OrderSide::Buy => self.policy_checker.check_liquidity(&order, &self.asks),
             OrderSide::Sell => self.policy_checker.check_liquidity(&order, &self.bids),
         };
-        if let Err(reason) = liquidity_check {
-            return smallvec![CoreEvent::OrderCancelled {
-                order_id: order.order_id,
-                remaining_amount: order.amount,
-                reason,
-            }];
+        match liquidity_check {
+            FokPreflight::Ready => {}
+            FokPreflight::LiquidityShortage => {
+                return smallvec![CoreEvent::OrderCancelled {
+                    order_id: order.order_id,
+                    remaining_amount: order.amount,
+                    reason: CancelReason::FokLiquidityShortage,
+                }];
+            }
+            FokPreflight::SelfTrade { maker_order_id } => {
+                let mut events = SmallVec::new();
+                if self.config.self_trade_action == SelfTradeAction::CancelBoth {
+                    let maker = match order.side {
+                        OrderSide::Buy => self.asks.remove(maker_order_id),
+                        OrderSide::Sell => self.bids.remove(maker_order_id),
+                    }
+                    .expect("FOK preflight maker must remain in the book");
+                    events.push(CoreEvent::MakerCancelled {
+                        order_id: maker.order_id,
+                        remaining_amount: maker.amount,
+                        reason: CancelReason::SelfTrade,
+                    });
+                }
+                events.push(CoreEvent::OrderCancelled {
+                    order_id: order.order_id,
+                    remaining_amount: order.amount,
+                    reason: CancelReason::SelfTrade,
+                });
+                return events;
+            }
         }
 
         let mut events = match order.side {
@@ -254,30 +278,22 @@ impl CoreEngine {
         if order.amount.is_positive() {
             match order.tif {
                 TimeInForce::GTC => {
-                    if self.check_against_book(order.side, order.price) {
-                        events.push(CoreEvent::OrderCancelled {
-                            order_id: order.order_id,
-                            remaining_amount: order.amount,
-                            reason: CancelReason::SelfTrade,
-                        });
-                    } else {
-                        let book_order = BookOrder {
-                            user_id: order.user_id,
-                            order_id: order.order_id,
-                            price: order.price,
-                            amount: order.amount,
-                        };
-                        match order.side {
-                            OrderSide::Buy => self.bids.insert(book_order),
-                            OrderSide::Sell => self.asks.insert(book_order),
-                        };
-                        events.push(CoreEvent::OrderPlaced {
-                            order_id: order.order_id,
-                            amount: order.amount,
-                            price: order.price,
-                            side: order.side,
-                        });
+                    let book_order = BookOrder {
+                        user_id: order.user_id,
+                        order_id: order.order_id,
+                        price: order.price,
+                        amount: order.amount,
+                    };
+                    match order.side {
+                        OrderSide::Buy => self.bids.insert(book_order),
+                        OrderSide::Sell => self.asks.insert(book_order),
                     }
+                    events.push(CoreEvent::OrderPlaced {
+                        order_id: order.order_id,
+                        amount: order.amount,
+                        price: order.price,
+                        side: order.side,
+                    });
                 }
                 TimeInForce::IOC => {
                     events.push(CoreEvent::OrderCancelled {

@@ -15,7 +15,8 @@
   - увеличение объёма или изменение цены перевыставляет ордер (сброс приоритета, возможное пересечение спреда и матчинг);
   - при ошибке валидации или `PostOnlyViolation` исходный ордер остаётся в стакане нетронутым.
 - **Отмена (`cancel_order`)** и защита от дубликата активного `ClientOrderId` (`RejectReason::DuplicateClientOrderId`).
-- **Self-Trade Prevention**: `SelfTradeAction::Skip` и `SelfTradeAction::Allow` *(варианты `CancelBoth`/`CancelMaker`/`CancelTaker` объявлены в типе и запланированы к реализации)*.
+- **Self-Trade Prevention**: `SelfTradeAction::{Allow, CancelMaker, CancelTaker, CancelBoth}`; по умолчанию входящий ордер отменяется при встрече собственного мейкера (`CancelTaker`).
+- `Skip` и `DecrementAndCancel` удалены из публичного enum; сохранённые конфиги с этими значениями нужно заменить на одну из поддерживаемых политик.
 - **Конфигурация инструмента**: настраиваемые шаги цены `tick_size` и объёма `lot_size`.
 - **Публичные маркет-данные**: `best_bid()`, `best_ask()`, `bbo()`, `depth(limit)` (`OrderBookSnapshot`), `PublicTrade`.
 - **Логирование и diff**: `Logger`, `LogDiff`, `TestReport`.
@@ -71,7 +72,7 @@ use uuid::Uuid;
 
 fn main() {
     let mut engine: MatchEngine = MatchEngine::new(EngineConfig {
-        self_trade_action: SelfTradeAction::Skip,
+        self_trade_action: SelfTradeAction::CancelTaker,
         tick_size: Some(Price(50)),  // шаг цены 50 тиков
         lot_size: Some(Amount(1)),   // шаг объёма 1 лот
     });

@@ -47,7 +47,7 @@ pub struct CoreConfig {
 impl Default for CoreConfig {
     fn default() -> Self {
         Self {
-            self_trade_action: SelfTradeAction::Allow,
+            self_trade_action: SelfTradeAction::CancelTaker,
         }
     }
 }
@@ -69,9 +69,8 @@ pub enum TimeInForce {
 pub enum SelfTradeAction {
     CancelBoth,
     CancelMaker,
-    CancelTaker,
-    DecrementAndCancel,
     #[default]
+    CancelTaker,
     Allow,
 }
 
@@ -190,6 +189,11 @@ pub enum CoreEvent {
     TradeExecuted(CoreTrade),
     MakerFilled {
         order_id: OrderId,
+    },
+    MakerCancelled {
+        order_id: OrderId,
+        remaining_amount: Amount,
+        reason: CancelReason,
     },
     OrderCancelled {
         order_id: OrderId,
